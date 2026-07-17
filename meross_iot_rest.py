@@ -76,9 +76,21 @@ def send_discord_notification(title: str, message: str, color: int) -> None:
             if response.status >= 400:
                 logging.warning("Discord notification failed with status %s.", response.status)
     except urllib.error.HTTPError as e:
-        logging.warning("Discord notification failed with status %s.", e.code)
-    except (urllib.error.URLError, TimeoutError, OSError):
-        logging.warning("Discord notification could not be sent.")
+        response_body = e.read().decode("utf-8", errors="replace").strip()
+        if response_body:
+            logging.warning(
+                "Discord notification failed with status %s: %s",
+                e.code,
+                response_body,
+            )
+        else:
+            logging.warning("Discord notification failed with status %s.", e.code)
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        logging.warning(
+            "Discord notification could not be sent: %s: %s",
+            type(e).__name__,
+            e,
+        )
 
 
 def notify_business_event(title: str, message: str) -> None:

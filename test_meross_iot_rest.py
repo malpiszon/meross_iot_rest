@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import patch, MagicMock
 import json
+import urllib.error
 import meross_iot_rest
 from meross_iot_rest import app
 
@@ -87,6 +88,38 @@ class MerossIotRestTestCase(unittest.TestCase):
         self.assertEqual(payload["embeds"][0]["title"], "Meross initialization failed")
         self.assertEqual(payload["embeds"][0]["description"], "An error occurred. Check the application logs.")
         self.assertEqual(payload["embeds"][0]["footer"]["text"], "Meross Test App")
+
+    @patch('meross_iot_rest.urllib.request.urlopen')
+    def test_discord_notification_logs_connection_failure_detail(self, mock_urlopen):
+        mock_urlopen.side_effect = urllib.error.URLError("connection refused")
+
+        with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
+                self.assertLogs(level='WARNING') as logs:
+            meross_iot_rest.notify_error("Meross initialization failed")
+
+        self.assertIn(
+            "Discord notification could not be sent: URLError: <urlopen error connection refused>",
+            logs.output[0],
+        )
+
+    @patch('meross_iot_rest.urllib.request.urlopen')
+    def test_discord_notification_logs_http_error_body(self, mock_urlopen):
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            'https://discord.example/webhook',
+            400,
+            'Bad Request',
+            {},
+            MagicMock(read=MagicMock(return_value=b'{"message":"invalid webhook"}')),
+        )
+
+        with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
+                self.assertLogs(level='WARNING') as logs:
+            meross_iot_rest.notify_error("Meross initialization failed")
+
+        self.assertIn(
+            'Discord notification failed with status 400: {"message":"invalid webhook"}',
+            logs.output[0],
+        )
 
 if __name__ == '__main__':
     unittest.main()

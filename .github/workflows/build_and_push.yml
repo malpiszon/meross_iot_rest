@@ -11,7 +11,6 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  PYTHON_IMAGE_VERSION: 3.14-alpine
 
 jobs:
   build:
@@ -25,17 +24,41 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v6
 
+      - name: Read Python base image from Dockerfile
+        id: python-base
+        shell: bash
+        run: |
+          image_tag="$(sed -nE 's/^FROM python:([^ ]+) AS base$/\1/p' Dockerfile)"
+          if [ -z "${image_tag}" ]; then
+            echo "::error::No 'FROM python:<tag> AS base' line found in Dockerfile."
+            exit 1
+          fi
+          echo "image_tag=${image_tag}" >> "$GITHUB_OUTPUT"
+          echo "image=python:${image_tag}" >> "$GITHUB_OUTPUT"
+          echo "python_version=${image_tag%%-*}" >> "$GITHUB_OUTPUT"
+
+      - name: Get MerossIot version
+        id: lib-version
+        shell: bash
+        run: |
+          version="$(curl -fsS https://pypi.org/pypi/meross-iot/json | jq -r .info.version)"
+          if [ -z "${version}" ] || [ "${version}" = "null" ]; then
+            echo "::error::Could not read the meross-iot version from PyPI."
+            exit 1
+          fi
+          echo "merossiot_version=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Set up Python for tests
         uses: actions/setup-python@v6
         with:
-          python-version: '3.14'
+          python-version: ${{ steps.python-base.outputs.python_version }}
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install pytest
-          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-      
+          pip install -r requirements.txt "meross_iot==${{ steps.lib-version.outputs.merossiot_version }}"
+
       - name: Test with pytest
         run: pytest
 
@@ -45,13 +68,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
-      - name: Resolve Python base image
-        id: python-base
+      - name: Resolve Python base image digest
+        id: python-digest
         shell: bash
         run: |
-          image="python:${PYTHON_IMAGE_VERSION}"
-          digest="$(docker buildx imagetools inspect "${image}" --format '{{.Manifest.Digest}}')"
-          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          digest="$(docker buildx imagetools inspect "${{ steps.python-base.outputs.image }}" --format '{{.Manifest.Digest}}')"
           echo "digest=${digest}" >> "$GITHUB_OUTPUT"
 
       - name: Login to GHCR
@@ -70,29 +91,19 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Get MerossIot version
-        id: lib-version
-        shell: bash
-        run: |
-            endpoint='https://api.github.com/repos/albertogeniola/MerossIot/releases/latest';
-            lib_summary=$(curl -s "${endpoint}");
-            version=$(echo "${lib_summary}" | jq '{"name"} | .name' | tr -d '"' | awk '{print $2}');
-            echo "merossiot_version=${version}" >> $GITHUB_OUTPUT
-          
-      - name: Get latest package version
+      - name: Check if an image for this MerossIot version exists
         id: package-version
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          lib_version=${{ steps.lib-version.outputs.merossiot_version }}
-          endpoint='/users/malpiszon/packages/container/meross_iot_rest/versions';
-          package_summary=$(gh api "${endpoint}");
-          package_for_version_exists=$(echo "${package_summary}" | jq '.[0].metadata.container.tags' | { grep -c "${lib_version}" || true; } );
-          echo "package_exists=${package_for_version_exists}" >> $GITHUB_OUTPUT
+          image="${{ env.REGISTRY }}/${{ github.repository }}:merossiot-${{ steps.lib-version.outputs.merossiot_version }}"
+          if docker buildx imagetools inspect "${image}" > /dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Extract Docker metadata
-        if: ${{ (github.event_name != 'schedule') || (steps.package-version.outputs.package_exists == '0') }}
+        if: ${{ (github.event_name != 'schedule') || (steps.package-version.outputs.exists == 'false') }}
         id: meta
         uses: docker/metadata-action@v6
         with:
@@ -103,16 +114,19 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=sha,prefix=sha-
             type=raw,value=merossiot-${{ steps.lib-version.outputs.merossiot_version }}
-            type=raw,value=python-${{ env.PYTHON_IMAGE_VERSION }}
+            type=raw,value=python-${{ steps.python-base.outputs.image_tag }}
+          labels: |
+            org.opencontainers.image.base.name=${{ steps.python-base.outputs.image }}
+            org.opencontainers.image.base.digest=${{ steps.python-digest.outputs.digest }}
 
       - name: Build and push
-        if: ${{ (github.event_name != 'schedule') || (steps.package-version.outputs.package_exists == '0') }}
+        if: ${{ (github.event_name != 'schedule') || (steps.package-version.outputs.exists == 'false') }}
         uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           build-args: |
-            "PYTHON_IMAGE_VERSION=${{ env.PYTHON_IMAGE_VERSION }}"
+            MEROSSIOT_VERSION=${{ steps.lib-version.outputs.merossiot_version }}
           pull: true
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
@@ -121,58 +135,14 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Delete all untagged packages
-        if: github.event_name != 'pull_request'
-        uses: actions/delete-package-versions@v5
-        with:
-          package-name: ${{ github.event.repository.name }}
-          package-type: 'container'
-          min-versions-to-keep: 0
-          delete-only-untagged-versions: 'true'
-
-      - name: Find package versions older than one year
-        id: old-package-versions
-        if: github.event_name != 'pull_request'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          OWNER: ${{ github.repository_owner }}
-          OWNER_TYPE: ${{ github.event.repository.owner.type }}
-          PACKAGE_NAME: ${{ github.event.repository.name }}
-        run: |
-          cutoff="$(date -u -d '1 year ago' '+%Y-%m-%dT%H:%M:%SZ')"
-          if [ "${OWNER_TYPE}" = "Organization" ]; then
-            endpoint="/orgs/${OWNER}/packages/container/${PACKAGE_NAME}/versions"
-          else
-            endpoint="/users/${OWNER}/packages/container/${PACKAGE_NAME}/versions"
-          fi
-
-          version_ids="$(gh api --paginate "${endpoint}" \
-            | jq -rs "[.[][] | select(.created_at < \"${cutoff}\") | .id] | join(\",\")")"
-
-          echo "version_ids=${version_ids}" >> $GITHUB_OUTPUT
-          if [ -z "${version_ids}" ]; then
-            echo "No package versions older than ${cutoff} found."
-          else
-            echo "Found package versions older than ${cutoff}: ${version_ids}"
-          fi
-
-      - name: Delete package versions older than one year
-        if: github.event_name != 'pull_request' && steps.old-package-versions.outputs.version_ids != ''
-        uses: actions/delete-package-versions@v5
-        with:
-          package-name: ${{ github.event.repository.name }}
-          package-type: 'container'
-          package-version-ids: ${{ steps.old-package-versions.outputs.version_ids }}
-
       - name: Generate build summary
         run: |
           MEROSS_IOT_VERSION=${{ steps.lib-version.outputs.merossiot_version }}
           PYTHON_IMAGE=${{ steps.python-base.outputs.image }}
-          PYTHON_IMAGE_DIGEST=${{ steps.python-base.outputs.digest }}
+          PYTHON_IMAGE_DIGEST=${{ steps.python-digest.outputs.digest }}
           RUN_TYPE=${{ github.event_name }}
-          NEW_VERSION_PACKAGE=${{ steps.package-version.outputs.package_exists == '0' }}
-          NEW_PACKAGE_BUILT=${{ (github.event_name != 'schedule') || (steps.package-version.outputs.package_exists == '0') }}
+          NEW_VERSION_PACKAGE=${{ steps.package-version.outputs.exists == 'false' }}
+          NEW_PACKAGE_BUILT=${{ (github.event_name != 'schedule') || (steps.package-version.outputs.exists == 'false') }}
           echo "## Build variables:" >> $GITHUB_STEP_SUMMARY
           echo "- MerossIot lib version: ${MEROSS_IOT_VERSION}" >> $GITHUB_STEP_SUMMARY
           echo "- Python image: ${PYTHON_IMAGE}" >> $GITHUB_STEP_SUMMARY

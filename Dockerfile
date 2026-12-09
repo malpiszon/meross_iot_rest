@@ -1,5 +1,6 @@
-ARG PYTHON_IMAGE_VERSION=3.14-alpine
-FROM python:${PYTHON_IMAGE_VERSION} AS builder
+FROM python:3.14-alpine AS base
+
+FROM base AS builder
 
 RUN apk add --no-cache build-base libffi-dev cmake
 
@@ -8,12 +9,11 @@ ENV PATH=/venv/bin:$PATH
 
 WORKDIR /build
 COPY requirements.txt requirements.txt
-RUN pip3 install --no-cache-dir -r requirements.txt
+ARG MEROSSIOT_VERSION
+RUN pip3 install --no-cache-dir -r requirements.txt ${MEROSSIOT_VERSION:+"meross_iot==${MEROSSIOT_VERSION}"}
 
-FROM python:${PYTHON_IMAGE_VERSION} AS app
+FROM base AS app
 
-ARG PYTHON_IMAGE_VERSION
-LABEL org.opencontainers.image.base.name="python:${PYTHON_IMAGE_VERSION}"
 LABEL org.opencontainers.image.licenses=MIT
 LABEL org.opencontainers.image.source=https://github.com/malpiszon/meross_iot_rest
 LABEL org.opencontainers.image.title=meross_iot_rest

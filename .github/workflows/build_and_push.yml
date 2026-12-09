@@ -12,6 +12,9 @@ on:
 env:
   REGISTRY: ghcr.io
 
+# GHCR package versions are deliberately never pruned: storage for public
+# packages is free, and deleting versions can break multi-platform images (#29).
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -41,7 +44,12 @@ jobs:
         id: lib-version
         shell: bash
         run: |
-          version="$(curl -fsS https://pypi.org/pypi/meross-iot/json | jq -r .info.version)"
+          # --retry covers timeouts, 429 and 5xx, so a short PyPI hiccup does not fail the run.
+          if ! json="$(curl -fsS --retry 3 --retry-delay 5 https://pypi.org/pypi/meross-iot/json)"; then
+            echo "::error::Could not reach PyPI to read the meross-iot version."
+            exit 1
+          fi
+          version="$(jq -r .info.version <<< "${json}")"
           if [ -z "${version}" ] || [ "${version}" = "null" ]; then
             echo "::error::Could not read the meross-iot version from PyPI."
             exit 1
@@ -96,11 +104,23 @@ jobs:
         shell: bash
         run: |
           image="${{ env.REGISTRY }}/${{ github.repository }}:merossiot-${{ steps.lib-version.outputs.merossiot_version }}"
-          if docker buildx imagetools inspect "${image}" > /dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          # Only a "not found" answer means the image is missing. Any other error
+          # (registry outage, rate limit, auth) must fail the run instead of
+          # triggering a rebuild that re-pushes latest.
+          for attempt in 1 2 3; do
+            if err="$(docker buildx imagetools inspect "${image}" 2>&1 >/dev/null)"; then
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if grep -qi 'not found' <<< "${err}"; then
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Attempt ${attempt} to inspect ${image} failed: ${err}"
+            sleep 10
+          done
+          echo "::error::Could not check whether ${image} exists."
+          exit 1
 
       - name: Extract Docker metadata
         if: ${{ (github.event_name != 'schedule') || (steps.package-version.outputs.exists == 'false') }}

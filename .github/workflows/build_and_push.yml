@@ -57,7 +57,7 @@ jobs:
           echo "merossiot_version=${version}" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python for tests
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ steps.python-base.outputs.python_version }}
 

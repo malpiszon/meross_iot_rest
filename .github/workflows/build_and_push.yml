@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       bump:
-        description: "Release version bump"
+        description: "Release version bump (master only)"
         type: choice
         options: [patch, minor, major]
         default: patch
@@ -18,27 +18,46 @@ on:
 env:
   REGISTRY: ghcr.io
 
-# Publishing runs reserve the next vX.Y.Z git tag; serialising them keeps two
-# runs from computing the same version.
+# Jobs that need more declare it themselves.
+permissions:
+  contents: read
+
+# Publishing runs on a ref run one at a time, so versions, X.Y and latest move
+# in commit order. GitHub keeps one pending run per group and cancels an older
+# pending one, which is safe because the newer run publishes newer code; a
+# cancelled manual minor/major bump must be started again. Pull requests are
+# not queued.
 concurrency:
-  group: publish-${{ github.ref }}
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.run_id) || format('publish-{0}', github.ref) }}
   cancel-in-progress: false
 
 # GHCR package versions are deliberately never pruned: storage for public
 # packages is free, and deleting versions can break multi-platform images (#29).
 
 jobs:
-  build:
+  # Read-only checks that decide what this run publishes.
+  plan:
     runs-on: ubuntu-latest
 
     permissions:
-      # write: publishing runs push the vX.Y.Z release tag.
-      contents: write
-      packages: write
+      contents: read
+      packages: read
+
+    outputs:
+      image_tag: ${{ steps.python-base.outputs.image_tag }}
+      image: ${{ steps.python-base.outputs.image }}
+      python_version: ${{ steps.python-base.outputs.python_version }}
+      merossiot_version: ${{ steps.lib-version.outputs.merossiot_version }}
+      digest: ${{ steps.python-digest.outputs.digest }}
+      reason: ${{ steps.rebuild-check.outputs.reason }}
+      old_base_digest: ${{ steps.rebuild-check.outputs.old_base_digest }}
+      publish: ${{ steps.publish.outputs.publish }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Read Python base image from Dockerfile
         id: python-base
@@ -69,26 +88,6 @@ jobs:
           fi
           echo "merossiot_version=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Python for tests
-        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
-        with:
-          python-version: ${{ steps.python-base.outputs.python_version }}
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install pytest
-          pip install -r requirements.txt "meross_iot==${{ steps.lib-version.outputs.merossiot_version }}"
-
-      - name: Test with pytest
-        run: pytest
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       - name: Login to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -98,7 +97,6 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Log into Docker Hub
-        id: docker-hub
         if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -126,8 +124,8 @@ jobs:
 
       - name: Decide whether the scheduled run rebuilds
         id: rebuild-check
-        # Only scheduled runs use the result; other runs always build, and a
-        # failure here must not block the builds that would fix the tags.
+        # Only scheduled runs use the result; other runs always build. A failure
+        # here fails the scheduled run without building.
         if: github.event_name == 'schedule'
         shell: bash
         env:
@@ -183,76 +181,203 @@ jobs:
           done
           set_reason none
 
+      # Only master publishes: a manual run on another branch builds and tests
+      # like a pull request, so it cannot overwrite master's moving tags.
+      - name: Decide whether this run publishes
+        id: publish
+        env:
+          PUBLISH: ${{ (github.event_name != 'pull_request') && (github.ref == 'refs/heads/master') && ((github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true')) }}
+        run: echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: plan
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Python for tests
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ needs.plan.outputs.python_version }}
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pytest
+          pip install -r requirements.txt "meross_iot==${{ needs.plan.outputs.merossiot_version }}"
+
+      - name: Test with pytest
+        run: pytest
+
+  # Reserves the next vX.Y.Z git tag for a publish from master, after the tests
+  # pass. The only job with contents: write; it checks out no code and runs no
+  # third-party actions.
+  reserve:
+    needs: [plan, test]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      stale: ${{ steps.version.outputs.stale }}
+
+    steps:
       - name: Reserve release version
         id: version
-        if: ${{ (github.event_name != 'pull_request') && ((github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true')) }}
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           BUMP: ${{ inputs.bump || 'patch' }}
         run: |
-          # Every published image gets a new version, so pinned consumers get
-          # Renovate/Dependabot updates for app, meross-iot and base changes.
-          latest="$(git ls-remote --tags --refs origin 'v*' | sed -E 's#.*refs/tags/##' \
-            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
-          if [ -z "${latest}" ]; then
-            version="1.0.0"
-          else
-            IFS=. read -r major minor patch <<< "${latest#v}"
-            case "${BUMP}" in
-              major) version="$((major + 1)).0.0" ;;
-              minor) version="${major}.$((minor + 1)).0" ;;
-              patch) version="${major}.${minor}.$((patch + 1))" ;;
-              *) echo "::error::Unknown bump '${BUMP}'."; exit 1 ;;
-            esac
+          # Every image published from master gets a new version, so pinned
+          # consumers get Renovate/Dependabot updates for app, meross-iot and
+          # base changes.
+          # A re-run of an old run, or a run that master has moved past, must
+          # not publish older code over newer tags; build skips stale runs.
+          head="$(gh api "repos/${REPO}/git/ref/heads/master" --jq .object.sha)"
+          if [ "${head}" != "${GITHUB_SHA}" ]; then
+            echo "::warning::${GITHUB_SHA} is no longer the head of master (${head}); not publishing."
+            echo "stale=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
-          if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "${version}"; then
-            echo "::error::Invalid version '${version}'."
+          latest_tag() {
+            gh api --paginate "repos/${REPO}/git/matching-refs/tags/v" --jq '.[].ref' \
+              | sed 's#^refs/tags/##' | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+              | { cat; [ -z "${1:-}" ] || echo "$1"; } | sort -V | tail -n1
+          }
+          errfile="$(mktemp)"
+          latest="$(latest_tag)"
+          # Creating the tag ref is atomic: a run that loses the race to the
+          # same version gets "Reference already exists" and takes the next one.
+          for attempt in 1 2 3; do
+            if [ -z "${latest}" ]; then
+              version="1.0.0"
+            else
+              IFS=. read -r major minor patch <<< "${latest#v}"
+              case "${BUMP}" in
+                major) version="$((major + 1)).0.0" ;;
+                minor) version="${major}.$((minor + 1)).0" ;;
+                patch) version="${major}.${minor}.$((patch + 1))" ;;
+                *) echo "::error::Unknown bump '${BUMP}'."; exit 1 ;;
+              esac
+            fi
+            if gh api "repos/${REPO}/git/refs" -f "ref=refs/tags/v${version}" -f "sha=${GITHUB_SHA}" --silent 2>"${errfile}"; then
+              echo "::notice::Release version ${version} (previous: ${latest:-none})."
+              echo "version=${version}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if ! grep -q 'Reference already exists' "${errfile}"; then
+              echo "::error::Could not create tag v${version}: $(cat "${errfile}")"
+              exit 1
+            fi
+            echo "::warning::Tag v${version} was taken by another run; retrying."
+            # The tag list can lag behind a ref just created, so never retry
+            # below the version that was taken.
+            latest="$(latest_tag "v${version}")"
+          done
+          echo "::error::Could not reserve a release version."
+          exit 1
+
+  build:
+    needs: [plan, test, reserve]
+    # reserve is skipped on runs that do not publish (pull requests, other
+    # branches, scheduled runs without a rebuild); those runs still build. A stale run
+    # (master has moved on) publishes nothing.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.test.result == 'success' && needs.reserve.result != 'failure' && needs.reserve.outputs.stale != 'true' }}
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Check the reserved version
+        if: needs.reserve.outputs.version != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.reserve.outputs.version }}
+        run: |
+          # "Re-run failed jobs" reuses reserve's output without re-running it,
+          # and the tag may have been released or taken by another run since.
+          if ! sha="$(gh api "repos/${REPO}/git/ref/tags/v${VERSION}" --jq .object.sha)" || [ "${sha}" != "${GITHUB_SHA}" ]; then
+            echo "::error::Tag v${VERSION} no longer points to ${GITHUB_SHA}; re-run all jobs instead."
             exit 1
           fi
-          # The tag is pushed before the build: a conflicting push fails the run
-          # instead of overwriting an image tag. A build that fails afterwards
-          # only leaves a version without an image.
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git tag -a "v${version}" -m "${version}" "${GITHUB_SHA}"
-          git push origin "v${version}"
-          echo "::notice::Release version ${version} (previous: ${latest:-none})."
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to GHCR
+        if: needs.plan.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log into Docker Hub
+        if: needs.plan.outputs.publish == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Extract Docker metadata
-        if: ${{ (github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true') }}
+        if: ${{ (github.event_name != 'schedule') || (needs.plan.outputs.publish == 'true') }}
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: |
             ${{ vars.DOCKERHUB_IMAGE_NAME }}
             ${{ env.REGISTRY }}/${{ github.repository }}
+          # latest=false: otherwise the semver rules add latest on their own,
+          # bypassing the default-branch guard on the raw latest rule.
+          flavor: |
+            latest=false
           # A base-digest rebuild keeps the commit, so it must not move sha-<commit>.
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=sha-,enable=${{ steps.rebuild-check.outputs.reason != 'new-base-digest' }}
-            type=raw,value=merossiot-${{ steps.lib-version.outputs.merossiot_version }}
-            type=raw,value=python-${{ steps.python-base.outputs.image_tag }}
-            type=semver,pattern={{version}},value=v${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.version != '' }}
-            type=semver,pattern={{major}}.{{minor}},value=v${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.version != '' }}
+            type=sha,prefix=sha-,enable=${{ needs.plan.outputs.reason != 'new-base-digest' }}
+            type=raw,value=merossiot-${{ needs.plan.outputs.merossiot_version }}
+            type=raw,value=python-${{ needs.plan.outputs.image_tag }}
+            type=semver,pattern={{version}},value=v${{ needs.reserve.outputs.version }},enable=${{ needs.reserve.outputs.version != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.reserve.outputs.version }},enable=${{ needs.reserve.outputs.version != '' }}
           labels: |
-            org.opencontainers.image.base.name=${{ steps.python-base.outputs.image }}
-            org.opencontainers.image.base.digest=${{ steps.python-digest.outputs.digest }}
+            org.opencontainers.image.base.name=${{ needs.plan.outputs.image }}
+            org.opencontainers.image.base.digest=${{ needs.plan.outputs.digest }}
 
       - name: Build and push
-        if: ${{ (github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true') }}
+        if: ${{ (github.event_name != 'schedule') || (needs.plan.outputs.publish == 'true') }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           # Build from the digest written to the base.digest label, so the label
           # the next scheduled check compares against matches the real base.
           build-contexts: |
-            ${{ steps.python-base.outputs.image }}=docker-image://${{ steps.python-base.outputs.image }}@${{ steps.python-digest.outputs.digest }}
+            ${{ needs.plan.outputs.image }}=docker-image://${{ needs.plan.outputs.image }}@${{ needs.plan.outputs.digest }}
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           build-args: |
-            MEROSSIOT_VERSION=${{ steps.lib-version.outputs.merossiot_version }}
+            MEROSSIOT_VERSION=${{ needs.plan.outputs.merossiot_version }}
           pull: true
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ needs.plan.outputs.publish == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=target,annotation-index.org.opencontainers.image.description=RESTed (Flask with Waitress) example of MerosIot library
@@ -261,14 +386,14 @@ jobs:
 
       - name: Generate build summary
         env:
-          MEROSS_IOT_VERSION: ${{ steps.lib-version.outputs.merossiot_version }}
-          PYTHON_IMAGE: ${{ steps.python-base.outputs.image }}
-          PYTHON_IMAGE_DIGEST: ${{ steps.python-digest.outputs.digest }}
+          MEROSS_IOT_VERSION: ${{ needs.plan.outputs.merossiot_version }}
+          PYTHON_IMAGE: ${{ needs.plan.outputs.image }}
+          PYTHON_IMAGE_DIGEST: ${{ needs.plan.outputs.digest }}
           RUN_TYPE: ${{ github.event_name }}
-          VERSION: ${{ steps.version.outputs.version }}
-          REASON: ${{ steps.rebuild-check.outputs.reason }}
-          OLD_BASE_DIGEST: ${{ steps.rebuild-check.outputs.old_base_digest }}
-          NEW_PACKAGE_PUSHED: ${{ (github.event_name != 'pull_request') && ((github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true')) }}
+          VERSION: ${{ needs.reserve.outputs.version }}
+          REASON: ${{ needs.plan.outputs.reason }}
+          OLD_BASE_DIGEST: ${{ needs.plan.outputs.old_base_digest }}
+          NEW_PACKAGE_PUSHED: ${{ needs.plan.outputs.publish }}
         run: |
           if [ "${RUN_TYPE}" != "schedule" ]; then
             REBUILD_REASON="${RUN_TYPE} run"
@@ -289,3 +414,53 @@ jobs:
             echo "- Rebuild reason: ${REBUILD_REASON}"
             echo "- New package built and pushed: ${NEW_PACKAGE_PUSHED}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # A failed build would otherwise use up a version that has no image (a broken
+  # scheduled rebuild retries daily). The tag is kept if the version's image
+  # tag reached a registry, so a later run never overwrites it.
+  unreserve:
+    needs: [reserve, build]
+    if: ${{ always() && needs.reserve.outputs.version != '' && needs.build.result != 'success' }}
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      packages: read
+
+    steps:
+      - name: Release unused version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.reserve.outputs.version }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE_NAME }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+          GHCR_USERNAME: ${{ github.actor }}
+        run: |
+          # Only this run's own tag is released, never one another run now holds.
+          if ! sha="$(gh api "repos/${REPO}/git/ref/tags/v${VERSION}" --jq .object.sha)" || [ "${sha}" != "${GITHUB_SHA}" ]; then
+            echo "::notice::Tag v${VERSION} is gone or not this run's; nothing to release."
+            exit 0
+          fi
+          # Logged in, so a private package or the anonymous rate limit is not
+          # mistaken for an error that keeps the tag. Plain docker login keeps
+          # third-party actions out of this contents: write job.
+          docker login "${REGISTRY}" -u "${GHCR_USERNAME}" --password-stdin <<< "${GH_TOKEN}"
+          [ -z "${DOCKERHUB_IMAGE}" ] || docker login -u "${DOCKERHUB_USERNAME}" --password-stdin <<< "${DOCKERHUB_TOKEN}"
+          errfile="$(mktemp)"
+          images=("${REGISTRY}/${REPO}:${VERSION}")
+          [ -z "${DOCKERHUB_IMAGE}" ] || images+=("${DOCKERHUB_IMAGE}:${VERSION}")
+          for image in "${images[@]}"; do
+            if docker buildx imagetools inspect "${image}" >/dev/null 2>"${errfile}"; then
+              echo "::warning::${image} was pushed; keeping tag v${VERSION}."
+              exit 0
+            fi
+            if ! grep -qi 'not found' "${errfile}"; then
+              echo "::error::Could not check ${image}; keeping tag v${VERSION}: $(cat "${errfile}")"
+              exit 1
+            fi
+          done
+          gh api -X DELETE "repos/${REPO}/git/refs/tags/v${VERSION}"
+          echo "::notice::Released unused version ${VERSION}."

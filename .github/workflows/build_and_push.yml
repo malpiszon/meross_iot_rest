@@ -2,6 +2,12 @@ name: Build and publish docker image
 
 on:
   workflow_dispatch:
+    inputs:
+      bump:
+        description: "Release version bump"
+        type: choice
+        options: [patch, minor, major]
+        default: patch
   push:
     branches: [ "master" ]
   pull_request:
@@ -12,6 +18,12 @@ on:
 env:
   REGISTRY: ghcr.io
 
+# Publishing runs reserve the next vX.Y.Z git tag; serialising them keeps two
+# runs from computing the same version.
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
 # GHCR package versions are deliberately never pruned: storage for public
 # packages is free, and deleting versions can break multi-platform images (#29).
 
@@ -20,7 +32,8 @@ jobs:
     runs-on: ubuntu-latest
 
     permissions:
-      contents: read
+      # write: publishing runs push the vX.Y.Z release tag.
+      contents: write
       packages: write
 
     steps:
@@ -170,6 +183,42 @@ jobs:
           done
           set_reason none
 
+      - name: Reserve release version
+        id: version
+        if: ${{ (github.event_name != 'pull_request') && ((github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true')) }}
+        shell: bash
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+        run: |
+          # Every published image gets a new version, so pinned consumers get
+          # Renovate/Dependabot updates for app, meross-iot and base changes.
+          latest="$(git ls-remote --tags --refs origin 'v*' | sed -E 's#.*refs/tags/##' \
+            | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+          if [ -z "${latest}" ]; then
+            version="1.0.0"
+          else
+            IFS=. read -r major minor patch <<< "${latest#v}"
+            case "${BUMP}" in
+              major) version="$((major + 1)).0.0" ;;
+              minor) version="${major}.$((minor + 1)).0" ;;
+              patch) version="${major}.${minor}.$((patch + 1))" ;;
+              *) echo "::error::Unknown bump '${BUMP}'."; exit 1 ;;
+            esac
+          fi
+          if ! grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "${version}"; then
+            echo "::error::Invalid version '${version}'."
+            exit 1
+          fi
+          # The tag is pushed before the build: a conflicting push fails the run
+          # instead of overwriting an image tag. A build that fails afterwards
+          # only leaves a version without an image.
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v${version}" -m "${version}" "${GITHUB_SHA}"
+          git push origin "v${version}"
+          echo "::notice::Release version ${version} (previous: ${latest:-none})."
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
       - name: Extract Docker metadata
         if: ${{ (github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true') }}
         id: meta
@@ -184,6 +233,8 @@ jobs:
             type=sha,prefix=sha-,enable=${{ steps.rebuild-check.outputs.reason != 'new-base-digest' }}
             type=raw,value=merossiot-${{ steps.lib-version.outputs.merossiot_version }}
             type=raw,value=python-${{ steps.python-base.outputs.image_tag }}
+            type=semver,pattern={{version}},value=v${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.version != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=v${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.version != '' }}
           labels: |
             org.opencontainers.image.base.name=${{ steps.python-base.outputs.image }}
             org.opencontainers.image.base.digest=${{ steps.python-digest.outputs.digest }}
@@ -214,6 +265,7 @@ jobs:
           PYTHON_IMAGE: ${{ steps.python-base.outputs.image }}
           PYTHON_IMAGE_DIGEST: ${{ steps.python-digest.outputs.digest }}
           RUN_TYPE: ${{ github.event_name }}
+          VERSION: ${{ steps.version.outputs.version }}
           REASON: ${{ steps.rebuild-check.outputs.reason }}
           OLD_BASE_DIGEST: ${{ steps.rebuild-check.outputs.old_base_digest }}
           NEW_PACKAGE_PUSHED: ${{ (github.event_name != 'pull_request') && ((github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true')) }}
@@ -233,6 +285,7 @@ jobs:
             echo "- Python image: ${PYTHON_IMAGE}"
             echo "- Python image digest: ${PYTHON_IMAGE_DIGEST}"
             echo "- Run type: ${RUN_TYPE}"
+            echo "- Release version: ${VERSION:-none}"
             echo "- Rebuild reason: ${REBUILD_REASON}"
             echo "- New package built and pushed: ${NEW_PACKAGE_PUSHED}"
           } >> "$GITHUB_STEP_SUMMARY"

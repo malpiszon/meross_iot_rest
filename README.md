@@ -31,6 +31,10 @@ Optional environment variables:
 - `MEROSS_API_BASE_URL` - defaults to `https://iotx-eu.meross.com`.
 - `APP_NAME` - name shown in Discord messages, defaults to `MerossIOT REST`.
 
+## Image tags
+
+Pin a version tag, `X.Y.Z` (or `X.Y`), so Renovate or Dependabot can propose updates. Every published image gets a new patch version: on code changes, and also on rebuilds for a new MerossIot release or Python base image. The `latest`, `sha-<commit>`, `merossiot-<version>` and `python-<tag>` tags are still published.
+
 [GitHubPackageBadge]: https://github.com/malpiszon/meross_iot_rest/actions/workflows/build_and_push.yml/badge.svg
 [GitHubPackageLink]: https://github.com/malpiszon/meross_iot_rest/pkgs/container/meross_iot_rest
 [DockerPublishingBadge]: https://github.com/malpiszon/meross_iot_rest/actions/workflows/build_and_push.yml/badge.svg

@@ -33,7 +33,7 @@ Optional environment variables:
 
 ## Image tags
 
-Pin a version tag, `X.Y.Z` (or `X.Y`), so Renovate or Dependabot can propose updates. Every image published from `master` gets a new version: on code changes, and also on rebuilds for a new MerossIot release or Python base image. Automatic publishes bump the patch; a manual workflow run can bump the minor or major instead. The `latest`, `sha-<commit>`, `merossiot-<version>` and `python-<tag>` tags are also published.
+Pin a version tag, `X.Y.Z` (or `X.Y`), so Renovate or Dependabot can propose updates. Every image published from `master` gets a new version: on code changes, and also on rebuilds for a new MerossIot release or Python base image. Automatic publishes bump the patch; a manual workflow run can bump the minor or major instead. The `latest`, `sha-<commit>`, `merossiot-<version>` and `python-<tag>` tags are also published. `sha-<commit>` exists only for commits that were the head of `master` when published.
 
 [GitHubPackageBadge]: https://github.com/malpiszon/meross_iot_rest/actions/workflows/build_and_push.yml/badge.svg
 [GitHubPackageLink]: https://github.com/malpiszon/meross_iot_rest/pkgs/container/meross_iot_rest

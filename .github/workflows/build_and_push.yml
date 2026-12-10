@@ -24,9 +24,10 @@ permissions:
 
 # Publishing runs on a ref run one at a time, so versions, X.Y and latest move
 # in commit order. GitHub keeps one pending run per group and cancels an older
-# pending one, which is safe because the newer run publishes newer code; a
-# cancelled manual minor/major bump must be started again. Pull requests are
-# not queued.
+# pending one. That is safe because the newer run publishes the head of master:
+# a push or manual run always does, and a scheduled run does when the head has
+# no sha-<commit> image yet. A cancelled manual minor/major bump must be started
+# again. Pull requests are not queued.
 concurrency:
   group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.run_id) || format('publish-{0}', github.ref) }}
   cancel-in-progress: false
@@ -129,8 +130,9 @@ jobs:
         if: github.event_name == 'schedule'
         shell: bash
         env:
-          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE_NAME }}:merossiot-${{ steps.lib-version.outputs.merossiot_version }}
-          GHCR_IMAGE: ${{ env.REGISTRY }}/${{ github.repository }}:merossiot-${{ steps.lib-version.outputs.merossiot_version }}
+          DOCKERHUB_REPO: ${{ vars.DOCKERHUB_IMAGE_NAME }}
+          GHCR_REPO: ${{ env.REGISTRY }}/${{ github.repository }}
+          MEROSSIOT_TAG: merossiot-${{ steps.lib-version.outputs.merossiot_version }}
           BASE_DIGEST: ${{ steps.python-digest.outputs.digest }}
         run: |
           set_reason() {
@@ -150,24 +152,47 @@ jobs:
           # retried by every scheduled run on purpose: the daily failed run is the
           # alert, and it clears itself once upstream or the Dockerfile is fixed.
           errfile="$(mktemp)"
-          for image in "${DOCKERHUB_IMAGE}" "${GHCR_IMAGE}"; do
+          # Prints the image's per-platform config as JSON. Returns 1 when the
+          # tag does not exist and 2 on any other error (it runs in a subshell,
+          # so it cannot exit the run itself).
+          inspect() {
+            local attempt err
             for attempt in 1 2 3; do
-              if image_json="$(docker buildx imagetools inspect "${image}" --format '{{json .Image}}' 2>"${errfile}")"; then
-                break
+              if docker buildx imagetools inspect "$1" --format '{{json .Image}}' 2>"${errfile}"; then
+                return 0
               fi
               err="$(cat "${errfile}")"
               if grep -qi 'not found' <<< "${err}"; then
-                echo "::notice::${image} does not exist."
-                set_reason missing-tag
-                exit 0
+                echo "::notice::$1 does not exist." >&2
+                return 1
               fi
-              echo "::warning::Attempt ${attempt} to inspect ${image} failed: ${err}"
+              echo "::warning::Attempt ${attempt} to inspect $1 failed: ${err}" >&2
               if [ "${attempt}" = 3 ]; then
-                echo "::error::Could not check whether ${image} exists."
-                exit 1
+                echo "::error::Could not check whether $1 exists." >&2
+                return 2
               fi
               sleep 10
             done
+          }
+          # A push run for the head of master can be cancelled while pending
+          # (see concurrency), so a head without its sha-<commit> image is built
+          # here. metadata-action's sha tag uses 7 characters.
+          for repo in "${DOCKERHUB_REPO}" "${GHCR_REPO}"; do
+            rc=0; inspect "${repo}:sha-${GITHUB_SHA::7}" > /dev/null || rc=$?
+            case "${rc}" in
+              0) ;;
+              1) set_reason unbuilt-commit; exit 0 ;;
+              *) exit 1 ;;
+            esac
+          done
+          for repo in "${DOCKERHUB_REPO}" "${GHCR_REPO}"; do
+            image="${repo}:${MEROSSIOT_TAG}"
+            rc=0; image_json="$(inspect "${image}")" || rc=$?
+            case "${rc}" in
+              0) ;;
+              1) set_reason missing-tag; exit 0 ;;
+              *) exit 1 ;;
+            esac
             # .Image is a map of platform -> image config for a multi-platform index.
             # A parse failure fails the run (set -e), so an unexpected format
             # cannot cause a daily rebuild.
@@ -226,6 +251,7 @@ jobs:
 
     outputs:
       version: ${{ steps.version.outputs.version }}
+      tag_object: ${{ steps.version.outputs.tag_object }}
       stale: ${{ steps.version.outputs.stale }}
 
     steps:
@@ -236,6 +262,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           BUMP: ${{ inputs.bump || 'patch' }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           # Every image published from master gets a new version, so pinned
           # consumers get Renovate/Dependabot updates for app, meross-iot and
@@ -257,6 +284,10 @@ jobs:
           latest="$(latest_tag)"
           # Creating the tag ref is atomic: a run that loses the race to the
           # same version gets "Reference already exists" and takes the next one.
+          # The tag is annotated with this run's id, so its tag object is unique
+          # to this run: build and unreserve compare the ref against it, so a
+          # later run that reserves the same version on the same commit is
+          # never mistaken for this one.
           for attempt in 1 2 3; do
             if [ -z "${latest}" ]; then
               version="1.0.0"
@@ -269,9 +300,12 @@ jobs:
                 *) echo "::error::Unknown bump '${BUMP}'."; exit 1 ;;
               esac
             fi
-            if gh api "repos/${REPO}/git/refs" -f "ref=refs/tags/v${version}" -f "sha=${GITHUB_SHA}" --silent 2>"${errfile}"; then
+            tag_object="$(gh api "repos/${REPO}/git/tags" -f "tag=v${version}" -f "object=${GITHUB_SHA}" -f type=commit \
+              -f "message=Release ${version}, reserved by run ${RUN_ID}" --jq .sha)"
+            if gh api "repos/${REPO}/git/refs" -f "ref=refs/tags/v${version}" -f "sha=${tag_object}" --silent 2>"${errfile}"; then
               echo "::notice::Release version ${version} (previous: ${latest:-none})."
               echo "version=${version}" >> "$GITHUB_OUTPUT"
+              echo "tag_object=${tag_object}" >> "$GITHUB_OUTPUT"
               exit 0
             fi
             if ! grep -q 'Reference already exists' "${errfile}"; then
@@ -311,11 +345,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           VERSION: ${{ needs.reserve.outputs.version }}
+          TAG_OBJECT: ${{ needs.reserve.outputs.tag_object }}
         run: |
-          # "Re-run failed jobs" reuses reserve's output without re-running it,
-          # and the tag may have been released or taken by another run since.
-          if ! sha="$(gh api "repos/${REPO}/git/ref/tags/v${VERSION}" --jq .object.sha)" || [ "${sha}" != "${GITHUB_SHA}" ]; then
-            echo "::error::Tag v${VERSION} no longer points to ${GITHUB_SHA}; re-run all jobs instead."
+          # "Re-run failed jobs" reuses reserve's output without re-running its
+          # checks: master may have moved on, and the tag may have been released
+          # or reserved again by another run since.
+          head="$(gh api "repos/${REPO}/git/ref/heads/master" --jq .object.sha)"
+          if [ "${head}" != "${GITHUB_SHA}" ]; then
+            echo "::error::${GITHUB_SHA} is no longer the head of master (${head}); not publishing older code."
+            exit 1
+          fi
+          if ! sha="$(gh api "repos/${REPO}/git/ref/tags/v${VERSION}" --jq .object.sha)" || [ "${sha}" != "${TAG_OBJECT}" ]; then
+            echo "::error::Tag v${VERSION} is no longer this run's; re-run all jobs instead."
             exit 1
           fi
 
@@ -333,8 +374,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # Also on runs that do not publish: the build pulls the Python base.
       - name: Log into Docker Hub
-        if: needs.plan.outputs.publish == 'true'
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -400,6 +442,7 @@ jobs:
           else
             case "${REASON}" in
               missing-tag) REBUILD_REASON="merossiot-${MEROSS_IOT_VERSION} tag missing (new meross-iot version or failed push)" ;;
+              unbuilt-commit) REBUILD_REASON="no sha-${GITHUB_SHA::7} image (head of master never published)" ;;
               new-base-digest) REBUILD_REASON="new Python base digest (${OLD_BASE_DIGEST:-no label} -> ${PYTHON_IMAGE_DIGEST})" ;;
               *) REBUILD_REASON="none (up to date)" ;;
             esac
@@ -434,13 +477,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           VERSION: ${{ needs.reserve.outputs.version }}
+          TAG_OBJECT: ${{ needs.reserve.outputs.tag_object }}
           DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE_NAME }}
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
           GHCR_USERNAME: ${{ github.actor }}
         run: |
           # Only this run's own tag is released, never one another run now holds.
-          if ! sha="$(gh api "repos/${REPO}/git/ref/tags/v${VERSION}" --jq .object.sha)" || [ "${sha}" != "${GITHUB_SHA}" ]; then
+          if ! sha="$(gh api "repos/${REPO}/git/ref/tags/v${VERSION}" --jq .object.sha)" || [ "${sha}" != "${TAG_OBJECT}" ]; then
             echo "::notice::Tag v${VERSION} is gone or not this run's; nothing to release."
             exit 0
           fi

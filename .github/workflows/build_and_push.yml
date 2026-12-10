@@ -76,13 +76,6 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
-      - name: Resolve Python base image digest
-        id: python-digest
-        shell: bash
-        run: |
-          digest="$(docker buildx imagetools inspect "${{ steps.python-base.outputs.image }}" --format '{{.Manifest.Digest}}')"
-          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
-
       - name: Login to GHCR
         if: github.event_name != 'pull_request'
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -99,11 +92,34 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Decide whether the scheduled run rebuilds
-        id: rebuild-check
+      - name: Resolve Python base image digest
+        id: python-digest
         shell: bash
         env:
-          IMAGE: ${{ env.REGISTRY }}/${{ github.repository }}:merossiot-${{ steps.lib-version.outputs.merossiot_version }}
+          BASE_IMAGE: ${{ steps.python-base.outputs.image }}
+        run: |
+          # Runs after the Docker Hub login to get the authenticated rate limit
+          # (pull_request runs stay anonymous). Retries cover a short registry error.
+          for attempt in 1 2 3; do
+            if digest="$(docker buildx imagetools inspect "${BASE_IMAGE}" --format '{{.Manifest.Digest}}')" && [ -n "${digest}" ]; then
+              echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::warning::Attempt ${attempt} to resolve the digest of ${BASE_IMAGE} failed."
+            [ "${attempt}" = 3 ] || sleep 10
+          done
+          echo "::error::Could not resolve the digest of ${BASE_IMAGE}."
+          exit 1
+
+      - name: Decide whether the scheduled run rebuilds
+        id: rebuild-check
+        # Only scheduled runs use the result; other runs always build, and a
+        # failure here must not block the builds that would fix the tags.
+        if: github.event_name == 'schedule'
+        shell: bash
+        env:
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE_NAME }}:merossiot-${{ steps.lib-version.outputs.merossiot_version }}
+          GHCR_IMAGE: ${{ env.REGISTRY }}/${{ github.repository }}:merossiot-${{ steps.lib-version.outputs.merossiot_version }}
           BASE_DIGEST: ${{ steps.python-digest.outputs.digest }}
         run: |
           set_reason() {
@@ -114,35 +130,45 @@ jobs:
               echo "rebuild=true" >> "$GITHUB_OUTPUT"
             fi
           }
-          # Only a "not found" answer means the image is missing. Any other error
+          # Both registries are checked, Docker Hub first: a push can reach one
+          # and fail on the other, and the next scheduled run must then rebuild.
+          # Only a "not found" answer means a tag is missing. Any other error
           # (registry outage, rate limit, auth) must fail the run instead of
           # triggering a rebuild that re-pushes latest.
+          # A rebuild that keeps failing (e.g. a new base breaks one platform) is
+          # retried by every scheduled run on purpose: the daily failed run is the
+          # alert, and it clears itself once upstream or the Dockerfile is fixed.
           errfile="$(mktemp)"
-          for attempt in 1 2 3; do
-            if image_json="$(docker buildx imagetools inspect "${IMAGE}" --format '{{json .Image}}' 2>"${errfile}")"; then
-              # .Image is a map of platform -> image config for a multi-platform index.
-              # A parse failure fails the run (set -e), so an unexpected format
-              # cannot cause a daily rebuild.
-              old_digests="$(jq -r '[.[].config.Labels["org.opencontainers.image.base.digest"] // empty] | unique | .[]' <<< "${image_json}")"
-              if [ "${old_digests}" = "${BASE_DIGEST}" ]; then
-                set_reason none
-              else
-                echo "::notice::Python base digest changed: '${old_digests//$'\n'/, }' -> '${BASE_DIGEST}'."
-                echo "old_base_digest=${old_digests//$'\n'/, }" >> "$GITHUB_OUTPUT"
-                set_reason new-base-digest
+          for image in "${DOCKERHUB_IMAGE}" "${GHCR_IMAGE}"; do
+            for attempt in 1 2 3; do
+              if image_json="$(docker buildx imagetools inspect "${image}" --format '{{json .Image}}' 2>"${errfile}")"; then
+                break
               fi
+              err="$(cat "${errfile}")"
+              if grep -qi 'not found' <<< "${err}"; then
+                echo "::notice::${image} does not exist."
+                set_reason missing-tag
+                exit 0
+              fi
+              echo "::warning::Attempt ${attempt} to inspect ${image} failed: ${err}"
+              if [ "${attempt}" = 3 ]; then
+                echo "::error::Could not check whether ${image} exists."
+                exit 1
+              fi
+              sleep 10
+            done
+            # .Image is a map of platform -> image config for a multi-platform index.
+            # A parse failure fails the run (set -e), so an unexpected format
+            # cannot cause a daily rebuild.
+            old_digests="$(jq -r '[.[].config.Labels["org.opencontainers.image.base.digest"] // empty] | unique | .[]' <<< "${image_json}")"
+            if [ "${old_digests}" != "${BASE_DIGEST}" ]; then
+              echo "::notice::Python base digest of ${image} changed: '${old_digests//$'\n'/, }' -> '${BASE_DIGEST}'."
+              echo "old_base_digest=${old_digests//$'\n'/, }" >> "$GITHUB_OUTPUT"
+              set_reason new-base-digest
               exit 0
             fi
-            err="$(cat "${errfile}")"
-            if grep -qi 'not found' <<< "${err}"; then
-              set_reason new-lib-version
-              exit 0
-            fi
-            echo "::warning::Attempt ${attempt} to inspect ${IMAGE} failed: ${err}"
-            sleep 10
           done
-          echo "::error::Could not check whether ${IMAGE} exists."
-          exit 1
+          set_reason none
 
       - name: Extract Docker metadata
         if: ${{ (github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true') }}
@@ -152,9 +178,10 @@ jobs:
           images: |
             ${{ vars.DOCKERHUB_IMAGE_NAME }}
             ${{ env.REGISTRY }}/${{ github.repository }}
+          # A base-digest rebuild keeps the commit, so it must not move sha-<commit>.
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
-            type=sha,prefix=sha-
+            type=sha,prefix=sha-,enable=${{ steps.rebuild-check.outputs.reason != 'new-base-digest' }}
             type=raw,value=merossiot-${{ steps.lib-version.outputs.merossiot_version }}
             type=raw,value=python-${{ steps.python-base.outputs.image_tag }}
           labels: |
@@ -189,13 +216,13 @@ jobs:
           RUN_TYPE: ${{ github.event_name }}
           REASON: ${{ steps.rebuild-check.outputs.reason }}
           OLD_BASE_DIGEST: ${{ steps.rebuild-check.outputs.old_base_digest }}
-          NEW_PACKAGE_BUILT: ${{ (github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true') }}
+          NEW_PACKAGE_PUSHED: ${{ (github.event_name != 'pull_request') && ((github.event_name != 'schedule') || (steps.rebuild-check.outputs.rebuild == 'true')) }}
         run: |
           if [ "${RUN_TYPE}" != "schedule" ]; then
             REBUILD_REASON="${RUN_TYPE} run"
           else
             case "${REASON}" in
-              new-lib-version) REBUILD_REASON="new meross-iot version" ;;
+              missing-tag) REBUILD_REASON="merossiot-${MEROSS_IOT_VERSION} tag missing (new meross-iot version or failed push)" ;;
               new-base-digest) REBUILD_REASON="new Python base digest (${OLD_BASE_DIGEST:-no label} -> ${PYTHON_IMAGE_DIGEST})" ;;
               *) REBUILD_REASON="none (up to date)" ;;
             esac
@@ -207,5 +234,5 @@ jobs:
             echo "- Python image digest: ${PYTHON_IMAGE_DIGEST}"
             echo "- Run type: ${RUN_TYPE}"
             echo "- Rebuild reason: ${REBUILD_REASON}"
-            echo "- New package built and pushed: ${NEW_PACKAGE_BUILT}"
+            echo "- New package built and pushed: ${NEW_PACKAGE_PUSHED}"
           } >> "$GITHUB_STEP_SUMMARY"

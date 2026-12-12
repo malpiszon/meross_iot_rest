@@ -2,7 +2,10 @@
 import unittest
 from unittest.mock import patch, MagicMock
 import json
+import os
+import tempfile
 import urllib.error
+from get_docker_secret import get_docker_secret
 import meross_iot_rest
 from meross_iot_rest import app
 
@@ -120,6 +123,43 @@ class MerossIotRestTestCase(unittest.TestCase):
             'Discord notification failed with status 400: {"message":"invalid webhook"}',
             logs.output[0],
         )
+
+
+class CredentialSourceTestCase(unittest.TestCase):
+    """Pins the get-docker-secret defaults the app relies on: the secret file wins,
+    and the upper-cased env var is the fallback when no file exists."""
+
+    def setUp(self):
+        secrets_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(secrets_dir.cleanup)
+        self.secrets_dir = secrets_dir.name
+
+    def read(self, name):
+        # Same call as the app, pointed at a temporary folder instead of /run/secrets.
+        return get_docker_secret(name, secrets_dir=self.secrets_dir)
+
+    def write_secret(self, name, value):
+        with open(os.path.join(self.secrets_dir, name), 'w') as secret_file:
+            secret_file.write(value + '\n')
+
+    def test_env_var_used_without_secret_file(self):
+        with patch.dict(os.environ, {'MEROSS_EMAIL': 'env@example.com'}):
+            self.assertEqual(self.read('meross_email'), 'env@example.com')
+
+    def test_secret_file_used_without_env_var(self):
+        self.write_secret('meross_email', 'secret@example.com')
+        with patch.dict(os.environ, clear=True):
+            self.assertEqual(self.read('meross_email'), 'secret@example.com')
+
+    def test_secret_file_wins_over_env_var(self):
+        self.write_secret('meross_email', 'secret@example.com')
+        with patch.dict(os.environ, {'MEROSS_EMAIL': 'env@example.com'}):
+            self.assertEqual(self.read('meross_email'), 'secret@example.com')
+
+    def test_optional_webhook_unset_everywhere_is_none(self):
+        with patch.dict(os.environ, clear=True):
+            self.assertIsNone(self.read('discord_webhook_url'))
+
 
 if __name__ == '__main__':
     unittest.main()

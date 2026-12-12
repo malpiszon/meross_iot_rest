@@ -12,18 +12,18 @@ Starts a Meross Manager infinite loop that executes operations received from RES
 - Right now only:
   - `mss620` device supported.
   - `on`, `off`, `toggle` operations supported.
-- Credentials taken from environment variables, with Docker secrets as a fallback.
+- Credentials taken from Docker secrets, with environment variables as a fallback (`get-docker-secret` lib).
 - Optional Discord notifications for app lifecycle events and important errors.
 
 ## Configuration
 
-Credentials are read from environment variables. When one is unset or empty, the matching Docker secret (a file in `/run/secrets`) is used instead.
+Credentials are read from Docker secrets (files in `/run/secrets`). When a secret file is missing, the matching environment variable is used instead. Prefer secrets: environment variables are visible in `docker inspect` and the process environment. On Kubernetes, a Secret mounted as files at `/run/secrets` works the same way.
 
-| Environment variable | Docker secret | |
+| Docker secret | Environment variable | |
 | --- | --- | --- |
-| `MEROSS_EMAIL` | `meross_email` | required |
-| `MEROSS_PASSWORD` | `meross_password` | required |
-| `DISCORD_WEBHOOK_URL` | `discord_webhook_url` | optional, enables Discord notifications |
+| `meross_email` | `MEROSS_EMAIL` | required |
+| `meross_password` | `MEROSS_PASSWORD` | required |
+| `discord_webhook_url` | `DISCORD_WEBHOOK_URL` | optional, enables Discord notifications |
 
 Other optional environment variables:
 

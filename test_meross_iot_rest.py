@@ -1,7 +1,6 @@
 
 import unittest
 from unittest.mock import patch, MagicMock
-import functools
 import json
 import os
 import tempfile
@@ -126,51 +125,40 @@ class MerossIotRestTestCase(unittest.TestCase):
         )
 
 
-class ReadCredentialTestCase(unittest.TestCase):
+class CredentialSourceTestCase(unittest.TestCase):
+    """Pins the get-docker-secret defaults the app relies on: the secret file wins,
+    and the upper-cased env var is the fallback when no file exists."""
 
     def setUp(self):
         secrets_dir = tempfile.TemporaryDirectory()
         self.addCleanup(secrets_dir.cleanup)
         self.secrets_dir = secrets_dir.name
-        # Real library, pointed at a temporary secrets folder instead of /run/secrets.
-        patcher = patch(
-            'meross_iot_rest.get_docker_secret',
-            functools.partial(get_docker_secret, secrets_dir=self.secrets_dir),
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
+
+    def read(self, name):
+        # Same call as the app, pointed at a temporary folder instead of /run/secrets.
+        return get_docker_secret(name, secrets_dir=self.secrets_dir)
 
     def write_secret(self, name, value):
         with open(os.path.join(self.secrets_dir, name), 'w') as secret_file:
             secret_file.write(value + '\n')
 
-    def test_env_var_used(self):
+    def test_env_var_used_without_secret_file(self):
         with patch.dict(os.environ, {'MEROSS_EMAIL': 'env@example.com'}):
-            self.assertEqual(
-                meross_iot_rest.read_credential('MEROSS_EMAIL', 'meross_email'), 'env@example.com')
+            self.assertEqual(self.read('meross_email'), 'env@example.com')
 
-    def test_docker_secret_used_when_env_var_unset(self):
+    def test_secret_file_used_without_env_var(self):
         self.write_secret('meross_email', 'secret@example.com')
         with patch.dict(os.environ, clear=True):
-            self.assertEqual(
-                meross_iot_rest.read_credential('MEROSS_EMAIL', 'meross_email'), 'secret@example.com')
+            self.assertEqual(self.read('meross_email'), 'secret@example.com')
 
-    def test_docker_secret_used_when_env_var_empty(self):
-        self.write_secret('meross_email', 'secret@example.com')
-        with patch.dict(os.environ, {'MEROSS_EMAIL': ''}):
-            self.assertEqual(
-                meross_iot_rest.read_credential('MEROSS_EMAIL', 'meross_email'), 'secret@example.com')
-
-    def test_env_var_wins_over_docker_secret(self):
+    def test_secret_file_wins_over_env_var(self):
         self.write_secret('meross_email', 'secret@example.com')
         with patch.dict(os.environ, {'MEROSS_EMAIL': 'env@example.com'}):
-            self.assertEqual(
-                meross_iot_rest.read_credential('MEROSS_EMAIL', 'meross_email'), 'env@example.com')
+            self.assertEqual(self.read('meross_email'), 'secret@example.com')
 
     def test_optional_webhook_unset_everywhere_is_none(self):
         with patch.dict(os.environ, clear=True):
-            self.assertIsNone(
-                meross_iot_rest.read_credential('DISCORD_WEBHOOK_URL', 'discord_webhook_url'))
+            self.assertIsNone(self.read('discord_webhook_url'))
 
 
 if __name__ == '__main__':

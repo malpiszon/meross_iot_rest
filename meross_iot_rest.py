@@ -19,9 +19,15 @@ from meross_iot.manager import MerossManager
 from meross_iot.model.enums import OnlineStatus
 from waitress import serve
 
-EMAIL = get_docker_secret('meross_email')
-PASSWORD = get_docker_secret('meross_password')
-DISCORD_WEBHOOK_URL = get_docker_secret('discord_webhook_url')
+
+def read_credential(env_name: str, secret_name: str) -> str | None:
+    """Env var first; an unset or empty one falls back to the Docker secret."""
+    return os.environ.get(env_name) or get_docker_secret(secret_name, getenv=False)
+
+
+EMAIL = read_credential('MEROSS_EMAIL', 'meross_email')
+PASSWORD = read_credential('MEROSS_PASSWORD', 'meross_password')
+DISCORD_WEBHOOK_URL = read_credential('DISCORD_WEBHOOK_URL', 'discord_webhook_url')
 API_BASE_URL = os.environ.get('MEROSS_API_BASE_URL', 'https://iotx-eu.meross.com')  # Default URL
 APP_NAME = os.environ.get('APP_NAME', 'MerossIOT REST')
 DISCORD_COLOR_SUCCESS = 0x2ECC71

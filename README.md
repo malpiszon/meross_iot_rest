@@ -12,21 +12,20 @@ Starts a Meross Manager infinite loop that executes operations received from RES
 - Right now only:
   - `mss620` device supported.
   - `on`, `off`, `toggle` operations supported.
-- Secrets taken from Docker secrets (`get-docker-secret` lib).
+- Credentials taken from environment variables, with Docker secrets as a fallback.
 - Optional Discord notifications for app lifecycle events and important errors.
 
 ## Configuration
 
-Required Docker secrets:
+Credentials are read from environment variables. When one is unset or empty, the matching Docker secret (a file in `/run/secrets`) is used instead.
 
-- `meross_email`
-- `meross_password`
+| Environment variable | Docker secret | |
+| --- | --- | --- |
+| `MEROSS_EMAIL` | `meross_email` | required |
+| `MEROSS_PASSWORD` | `meross_password` | required |
+| `DISCORD_WEBHOOK_URL` | `discord_webhook_url` | optional, enables Discord notifications |
 
-Optional Docker secret:
-
-- `discord_webhook_url` - enables Discord notifications when provided.
-
-Optional environment variables:
+Other optional environment variables:
 
 - `MEROSS_API_BASE_URL` - defaults to `https://iotx-eu.meross.com`.
 - `APP_NAME` - name shown in Discord messages, defaults to `MerossIOT REST`.

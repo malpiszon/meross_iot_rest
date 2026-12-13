@@ -161,5 +161,29 @@ class CredentialSourceTestCase(unittest.TestCase):
             self.assertIsNone(self.read('discord_webhook_url'))
 
 
+class SignalHandlerTestCase(unittest.TestCase):
+
+    def setUp(self):
+        meross_iot_rest.shutdown_requested.clear()
+
+    def tearDown(self):
+        meross_iot_rest.shutdown_requested.clear()
+
+    def test_first_signal_stops_server(self):
+        with self.assertRaises(SystemExit):
+            meross_iot_rest.signal_handler(15, None)
+
+        self.assertTrue(meross_iot_rest.shutdown_requested.is_set())
+
+    def test_repeated_signal_is_ignored(self):
+        with self.assertRaises(SystemExit):
+            meross_iot_rest.signal_handler(15, None)
+
+        with patch('meross_iot_rest.send_discord_notification') as mock_notify:
+            meross_iot_rest.signal_handler(15, None)
+
+        mock_notify.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()

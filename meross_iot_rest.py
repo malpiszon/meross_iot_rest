@@ -36,8 +36,8 @@ root_logger.setLevel(logging.INFO)
 
 # --- Queue for device operations ---
 device_operations_queue: Queue = Queue()
-# --- App should be stopped by signal ---
-signal_queue: Queue = Queue()
+# --- Set on the first shutdown signal ---
+shutdown_requested = threading.Event()
 # --- Meross initialization flag ---
 meross_initialized = False
 
@@ -102,9 +102,13 @@ def notify_error(title: str, message: str = "An error occurred. Check the applic
 
 
 def signal_handler(signum, frame):
+    if shutdown_requested.is_set():
+        logging.info(f"Signal {signum} received again; shutdown already in progress.")
+        return
     logging.info(f"Signal {signum} received. Starting the shut down process.")
-    notify_business_event("App shutdown requested", "The MerossIOT REST app received a shutdown signal.")
-    signal_queue.put(signum)
+    shutdown_requested.set()
+    # Runs in the main thread, inside waitress' loop: SystemExit makes serve() return.
+    raise SystemExit(0)
 
 
 def run_asyncio_loop_forever(asyncio_loop):
@@ -182,14 +186,7 @@ async def run_main_meross_loop(manager: MerossManager):
     device = get_device(manager)  # for now only 1 device supported: mss620
 
     logging.info("Starting main Meross operations loop.")
-    while device:
-        try:
-            signal_data = signal_queue.get(block=False)
-            if signal_data:
-                break
-        except Empty:
-            pass
-
+    while device and not shutdown_requested.is_set():
         try:
             operation, socket_no = device_operations_queue.get(timeout=1)
             logging.info(f"Handling operation: {operation}, socket: {socket_no}, device: {device.type}")
@@ -262,17 +259,25 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, signal_handler)
     signal.signal(signal.SIGINT, signal_handler)
     loop = asyncio.new_event_loop()
+    meross_future = None
     asyncio.set_event_loop(loop)
     try:
         asyncio_thread = threading.Thread(target=run_asyncio_loop_forever, args=(loop,))
         asyncio_thread.daemon = True
         asyncio_thread.start()
-        asyncio.run_coroutine_threadsafe(run_meross_loop(), loop)
+        meross_future = asyncio.run_coroutine_threadsafe(run_meross_loop(), loop)
         serve(app, host='0.0.0.0', port=8080)
     except Exception as e:
         logging.error(f"Unexpected error {e}")
         notify_error("Unexpected app error")
     finally:
         logging.info("Shutting down app.")
+        shutdown_requested.set()
+        try:
+            # Let the Meross loop log out; stays under Swarm's 10 s stop grace period.
+            if meross_future:
+                meross_future.result(timeout=5)
+        except Exception as e:
+            logging.warning(f"Meross loop did not stop cleanly: {type(e).__name__}: {e}")
         notify_business_event("App stopped", "The MerossIOT REST app is shutting down.")
         loop.stop()

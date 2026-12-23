@@ -22,7 +22,7 @@ env:
 permissions:
   contents: read
 
-# Publishing runs on a ref run one at a time, so versions, X.Y and latest move
+# Publishing runs on a ref run one at a time, so versions and latest move
 # in commit order. GitHub keeps one pending run per group and cancels an older
 # pending one. That is safe because the newer run publishes the head of master:
 # a push or manual run always does, and a scheduled run does when the head has
@@ -357,7 +357,7 @@ jobs:
           images: |
             ${{ vars.DOCKERHUB_IMAGE_NAME }}
             ${{ env.REGISTRY }}/${{ github.repository }}
-          # latest=false: otherwise the semver rules add latest on their own,
+          # latest=false: otherwise the semver rule adds latest on its own,
           # bypassing the default-branch guard on the raw latest rule.
           flavor: |
             latest=false
@@ -368,7 +368,6 @@ jobs:
             type=raw,value=merossiot-${{ needs.plan.outputs.merossiot_version }}
             type=raw,value=python-${{ needs.plan.outputs.image_tag }}
             type=semver,pattern={{version}},value=v${{ needs.reserve.outputs.version }},enable=${{ needs.reserve.outputs.version != '' }}
-            type=semver,pattern={{major}}.{{minor}},value=v${{ needs.reserve.outputs.version }},enable=${{ needs.reserve.outputs.version != '' }}
           labels: |
             org.opencontainers.image.base.name=${{ needs.plan.outputs.image }}
             org.opencontainers.image.base.digest=${{ needs.plan.outputs.digest }}

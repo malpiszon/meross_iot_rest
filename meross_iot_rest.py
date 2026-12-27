@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import asyncio
+import http.client
 import json
 import logging
 import os
@@ -159,6 +160,9 @@ def send_discord_notification(notification: DiscordNotification) -> None:
 
 
 def describe_discord_error(error: Exception) -> str:
+    if isinstance(error, (ValueError, http.client.InvalidURL)):
+        # The text can contain the webhook URL, which includes its token.
+        return f"{type(error).__name__}, check the Discord webhook URL"
     if not isinstance(error, urllib.error.HTTPError):
         return f"{type(error).__name__}: {error}"
     try:
@@ -177,8 +181,9 @@ def discord_retry_delay(error: Exception, delay: float) -> float | None:
             except ValueError:
                 return delay
         return delay if error.code >= 500 else None
-    # DNS and connection errors, timeouts.
-    return delay if isinstance(error, OSError) else None
+    # urllib wraps DNS, connection and sending errors in URLError. Errors while waiting for the response
+    # come unwrapped; Discord may have posted the message by then, so a retry could duplicate it.
+    return delay if isinstance(error, urllib.error.URLError) else None
 
 
 def deliver_discord_notification(notification: DiscordNotification) -> None:
@@ -701,6 +706,8 @@ def main():
         notify_business_event("App stopped", "The MerossIOT REST app is shutting down.")
         discord_queue.put(None)
         discord_thread.join(timeout=DISCORD_FLUSH_TIMEOUT)
+        if discord_thread.is_alive():
+            logging.warning("Shutting down before all Discord messages were sent.")
         logging.shutdown()
         # A normal exit would wait for a DNS lookup still running in asyncio's thread pool.
         os._exit(0)

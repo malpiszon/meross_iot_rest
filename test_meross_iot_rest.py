@@ -1,5 +1,6 @@
 
 import asyncio
+import http.client
 import io
 import logging
 import threading
@@ -166,7 +167,7 @@ class DiscordTestCase(unittest.TestCase):
         self.assertEqual(request.get_header("User-agent"), "meross-iot-rest/1.2.3")
 
     def test_temporary_failure_is_retried_in_order(self):
-        for error in (urllib.error.URLError("DNS failure"), TimeoutError("timed out"), http_error(503)):
+        for error in (urllib.error.URLError("DNS failure"), http_error(503)):
             with self.subTest(error=error):
                 self.urlopen.reset_mock()
                 self.urlopen.side_effect = [error, MagicMock(), MagicMock()]
@@ -175,8 +176,9 @@ class DiscordTestCase(unittest.TestCase):
                 self.assertEqual(self.run_sender(), [2])
                 self.assertEqual(self.titles(), ["first", "first", "second"])
 
-    def test_permanent_failure_is_not_retried(self):
-        for error in (http_error(400), http_error(404), ValueError("bad url")):
+    def test_failure_a_retry_cannot_fix_or_could_duplicate_is_not_retried(self):
+        for error in (http_error(400), http_error(404), ValueError("bad url"),
+                      TimeoutError("timed out"), http.client.RemoteDisconnected("no response")):
             with self.subTest(error=error):
                 self.urlopen.reset_mock()
                 self.urlopen.side_effect = [error, MagicMock()]
@@ -187,7 +189,7 @@ class DiscordTestCase(unittest.TestCase):
                 self.assertEqual(self.titles(), ["first", "second"])
 
     def test_delay_doubles_up_to_the_maximum_until_the_limit(self):
-        self.urlopen.side_effect = OSError("no network")
+        self.urlopen.side_effect = urllib.error.URLError("no network")
         now = 1000.0
 
         def wait(seconds):
@@ -212,7 +214,7 @@ class DiscordTestCase(unittest.TestCase):
 
     def test_message_past_its_limit_gets_one_attempt(self):
         self.configure(DISCORD_RETRY_FOR=0)
-        self.urlopen.side_effect = OSError("no network")
+        self.urlopen.side_effect = urllib.error.URLError("no network")
         meross_iot_rest.notify_error("example")
         with self.assertLogs(level='WARNING'):
             self.assertEqual(self.run_sender(), [])
@@ -233,7 +235,7 @@ class DiscordTestCase(unittest.TestCase):
             self.assertEqual(self.run_sender(), [])
 
     def test_timestamp_is_the_time_of_the_event(self):
-        self.urlopen.side_effect = [OSError("no network"), MagicMock()]
+        self.urlopen.side_effect = [urllib.error.URLError("no network"), MagicMock()]
         before = datetime.now(timezone.utc)
         meross_iot_rest.notify_error("example")
         after = datetime.now(timezone.utc)
@@ -251,7 +253,7 @@ class DiscordTestCase(unittest.TestCase):
         for error, detail in ((http_error(400, body=b'{"message":"invalid webhook"}'),
                                'status 400: {"message":"invalid webhook"}'),
                               (unreadable, 'status 400'),
-                              (ValueError("bad url"), 'ValueError: bad url')):
+                              (TimeoutError("timed out"), 'TimeoutError: timed out')):
             with self.subTest(detail=detail):
                 self.urlopen.side_effect = [error]
                 meross_iot_rest.notify_error("example")
@@ -259,13 +261,40 @@ class DiscordTestCase(unittest.TestCase):
                     self.run_sender()
                 self.assertTrue(logs.output[0].endswith(f"'example' not sent, giving up: {detail}"), logs.output[0])
 
+    def test_malformed_webhook_url_is_not_logged(self):
+        self.urlopen.side_effect = http.client.InvalidURL("'/api/web hooks/1/example-token'")
+        for url in ('discord.example/api/webhooks/1/example-token',  # Request raises ValueError
+                    'https://discord.example/api/web hooks/1/example-token'):
+            with self.subTest(url=url):
+                self.configure(DISCORD_WEBHOOK_URL=url)
+                meross_iot_rest.notify_error("example")
+                with self.assertLogs(level='WARNING') as logs:
+                    self.run_sender()
+                self.assertIn("check the Discord webhook URL", logs.output[0])
+                self.assertNotIn("example-token", logs.output[0])
+
+    def test_shutdown_warns_about_unsent_messages(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.configure(DISCORD_FLUSH_TIMEOUT=0.05, worker=MagicMock(), serve=MagicMock())
+        for sender, warned in ((release.wait, True), (lambda: None, False)):
+            with self.subTest(warned=warned), \
+                    patch('meross_iot_rest.run_discord_sender', sender), \
+                    patch('meross_iot_rest.signal.signal'), \
+                    patch('meross_iot_rest.logging.shutdown'), \
+                    patch('meross_iot_rest.os._exit') as mock_exit, \
+                    self.assertLogs(level='INFO') as logs:
+                meross_iot_rest.main()
+                mock_exit.assert_called_once_with(0)
+                self.assertEqual(any("before all Discord messages" in line for line in logs.output), warned)
+
     def test_shutdown_ends_the_wait_and_tries_each_message_once(self):
         self.configure(DISCORD_RETRY_MIN=30)
         attempted = threading.Event()
 
         def fail(*args, **kwargs):
             attempted.set()
-            raise OSError("no network")
+            raise urllib.error.URLError("no network")
 
         self.urlopen.side_effect = fail
         meross_iot_rest.notify_error("first")

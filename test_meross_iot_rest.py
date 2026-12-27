@@ -1,5 +1,7 @@
 
 import asyncio
+import http.client
+import io
 import logging
 import threading
 import time
@@ -9,6 +11,8 @@ import json
 import os
 import tempfile
 import urllib.error
+from datetime import datetime, timezone
+from queue import Queue
 from get_docker_secret import get_docker_secret
 import meross_iot_rest
 from meross_iot.manager import MerossManager
@@ -94,68 +98,6 @@ class MerossIotRestTestCase(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertIn(b'Socket number out of bounds', response.data)
 
-    @patch('meross_iot_rest.urllib.request.urlopen')
-    def test_discord_notification_skipped_without_webhook(self, mock_urlopen):
-        with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', None):
-            meross_iot_rest.send_discord_notification("App started", "The app has started.", 0)
-
-        mock_urlopen.assert_not_called()
-
-    @patch('meross_iot_rest.urllib.request.urlopen')
-    def test_discord_notification_sent_with_app_identity(self, mock_urlopen):
-        mock_response = MagicMock()
-        mock_response.__enter__.return_value.status = 204
-        mock_urlopen.return_value = mock_response
-
-        with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
-                patch('meross_iot_rest.APP_NAME', 'Meross Test App'), \
-                patch('meross_iot_rest.APP_VERSION', '1.2.3'), \
-                patch('meross_iot_rest.HOSTNAME', 'example-pod'):
-            meross_iot_rest.send_discord_notification(
-                "Meross initialization failed", "An error occurred. Check the application logs.", 0)
-
-        request = mock_urlopen.call_args.args[0]
-        payload = json.loads(request.data.decode("utf-8"))
-        self.assertEqual(payload["username"], "Meross Test App")
-        self.assertEqual(payload["embeds"][0]["title"], "Meross initialization failed")
-        self.assertEqual(payload["embeds"][0]["description"], "An error occurred. Check the application logs.")
-        self.assertEqual(payload["embeds"][0]["footer"]["text"], "Meross Test App 1.2.3 | example-pod")
-        self.assertEqual(request.get_header("User-agent"), "meross-iot-rest/1.2.3")
-
-    @patch('meross_iot_rest.urllib.request.urlopen')
-    def test_discord_notification_logs_connection_failure_detail(self, mock_urlopen):
-        mock_urlopen.side_effect = urllib.error.URLError("connection refused")
-
-        with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
-                self.assertLogs(level='WARNING') as logs:
-            meross_iot_rest.send_discord_notification(
-                "Meross initialization failed", "An error occurred. Check the application logs.", 0)
-
-        self.assertIn(
-            "Discord notification could not be sent: URLError: <urlopen error connection refused>",
-            logs.output[0],
-        )
-
-    @patch('meross_iot_rest.urllib.request.urlopen')
-    def test_discord_notification_logs_http_error_body(self, mock_urlopen):
-        mock_urlopen.side_effect = urllib.error.HTTPError(
-            'https://discord.example/webhook',
-            400,
-            'Bad Request',
-            {},
-            MagicMock(read=MagicMock(return_value=b'{"message":"invalid webhook"}')),
-        )
-
-        with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
-                self.assertLogs(level='WARNING') as logs:
-            meross_iot_rest.send_discord_notification(
-                "Meross initialization failed", "An error occurred. Check the application logs.", 0)
-
-        self.assertIn(
-            'Discord notification failed with status 400: {"message":"invalid webhook"}',
-            logs.output[0],
-        )
-
 
 class LibraryLogFilterTestCase(unittest.IsolatedAsyncioTestCase):
 
@@ -171,16 +113,204 @@ class LibraryLogFilterTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(logs.output, ['WARNING:meross_iot.manager:Another warning'])
 
 
-class DiscordSenderTestCase(unittest.TestCase):
+def http_error(status, headers=None, body=b''):
+    return urllib.error.HTTPError(
+        'https://discord.example/webhook', status, 'example', headers or {}, io.BytesIO(body))
 
-    def test_sends_in_order_and_survives_an_error(self):
-        with patch('meross_iot_rest.send_discord_notification', side_effect=[ValueError("bad url"), None]) as send:
+
+class DiscordTestCase(unittest.TestCase):
+
+    def setUp(self):
+        self.configure(DISCORD_WEBHOOK_URL='https://discord.example/webhook', discord_queue=Queue())
+        urlopen_patch = patch('meross_iot_rest.urllib.request.urlopen')
+        self.urlopen = urlopen_patch.start()
+        self.addCleanup(urlopen_patch.stop)
+        meross_iot_rest.shutdown_requested.clear()
+        self.addCleanup(meross_iot_rest.shutdown_requested.clear)
+
+    def configure(self, **values):
+        patcher = patch.multiple(meross_iot_rest, **values)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_sender(self):
+        """Sends what is queued without really waiting, and returns the waits."""
+        meross_iot_rest.discord_queue.put(None)
+        with patch.object(meross_iot_rest.shutdown_requested, 'wait') as wait:
+            meross_iot_rest.run_discord_sender()
+        return [call.args[0] for call in wait.call_args_list]
+
+    def attempts(self):
+        """The embed of each attempt."""
+        return [json.loads(call.args[0].data)['embeds'][0] for call in self.urlopen.call_args_list]
+
+    def titles(self):
+        return [embed['title'] for embed in self.attempts()]
+
+    def test_skipped_without_webhook(self):
+        self.configure(DISCORD_WEBHOOK_URL=None)
+        meross_iot_rest.notify_error("example")
+        self.run_sender()
+        self.urlopen.assert_not_called()
+
+    def test_sent_with_app_identity(self):
+        self.configure(APP_NAME='Meross Test App', APP_VERSION='1.2.3', HOSTNAME='example-pod')
+        meross_iot_rest.notify_error("Meross initialization failed")
+        self.assertEqual(self.run_sender(), [])
+
+        request = self.urlopen.call_args.args[0]
+        payload = json.loads(request.data)
+        self.assertEqual(payload["username"], "Meross Test App")
+        self.assertEqual(payload["embeds"][0]["title"], "Meross initialization failed")
+        self.assertEqual(payload["embeds"][0]["description"], "An error occurred. Check the application logs.")
+        self.assertEqual(payload["embeds"][0]["footer"]["text"], "Meross Test App 1.2.3 | example-pod")
+        self.assertEqual(request.get_header("User-agent"), "meross-iot-rest/1.2.3")
+
+    def test_temporary_failure_is_retried_in_order(self):
+        for error in (urllib.error.URLError("DNS failure"), http_error(503)):
+            with self.subTest(error=error):
+                self.urlopen.reset_mock()
+                self.urlopen.side_effect = [error, MagicMock(), MagicMock()]
+                meross_iot_rest.notify_error("first")
+                meross_iot_rest.notify_business_event("second", "message")
+                self.assertEqual(self.run_sender(), [2])
+                self.assertEqual(self.titles(), ["first", "first", "second"])
+
+    def test_failure_a_retry_cannot_fix_or_could_duplicate_is_not_retried(self):
+        for error in (http_error(400), http_error(404), ValueError("bad url"),
+                      TimeoutError("timed out"), http.client.RemoteDisconnected("no response")):
+            with self.subTest(error=error):
+                self.urlopen.reset_mock()
+                self.urlopen.side_effect = [error, MagicMock()]
+                meross_iot_rest.notify_error("first")
+                meross_iot_rest.notify_business_event("second", "message")
+                with self.assertLogs(level='WARNING'):
+                    self.assertEqual(self.run_sender(), [])
+                self.assertEqual(self.titles(), ["first", "second"])
+
+    def test_delay_doubles_up_to_the_maximum_until_the_limit(self):
+        self.urlopen.side_effect = urllib.error.URLError("no network")
+        now = 1000.0
+
+        def wait(seconds):
+            nonlocal now
+            now += seconds
+            waits.append(seconds)
+
+        waits = []
+        with patch('meross_iot_rest.time.monotonic', side_effect=lambda: now), \
+                patch.object(meross_iot_rest.shutdown_requested, 'wait', wait), \
+                self.assertLogs(level='WARNING') as logs:
             meross_iot_rest.notify_error("first")
-            meross_iot_rest.notify_business_event("second", "message")
+            meross_iot_rest.notify_error("second")
             meross_iot_rest.discord_queue.put(None)
             meross_iot_rest.run_discord_sender()
 
-        self.assertEqual([call.args[0] for call in send.call_args_list], ["first", "second"])
+        self.assertEqual(waits[:6], [2, 4, 8, 16, 30, 30])
+        self.assertLessEqual(sum(waits), 300)
+        # The second one waited behind the first, so it has little time left, not another 5 minutes.
+        self.assertEqual(len(logs.output), 2)
+        self.assertIn("second", self.titles())
+
+    def test_message_past_its_limit_gets_one_attempt(self):
+        self.configure(DISCORD_RETRY_FOR=0)
+        self.urlopen.side_effect = urllib.error.URLError("no network")
+        meross_iot_rest.notify_error("example")
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(self.run_sender(), [])
+        self.assertEqual(self.titles(), ["example"])
+
+    def test_rate_limit_respects_retry_after(self):
+        for headers, expected in (({'Retry-After': '7'}, 7), ({'Retry-After': '1'}, 2), ({}, 2),
+                                  ({'Retry-After': 'Wed, 21 Oct 2015 07:28:00 GMT'}, 2)):
+            with self.subTest(headers=headers):
+                self.urlopen.side_effect = [http_error(429, headers), MagicMock()]
+                meross_iot_rest.notify_error("example")
+                self.assertEqual(self.run_sender(), [expected])
+
+    def test_rate_limit_longer_than_the_limit_gives_up(self):
+        self.urlopen.side_effect = [http_error(429, {'Retry-After': '3600'})]
+        meross_iot_rest.notify_error("example")
+        with self.assertLogs(level='WARNING'):
+            self.assertEqual(self.run_sender(), [])
+
+    def test_timestamp_is_the_time_of_the_event(self):
+        self.urlopen.side_effect = [urllib.error.URLError("no network"), MagicMock()]
+        before = datetime.now(timezone.utc)
+        meross_iot_rest.notify_error("example")
+        after = datetime.now(timezone.utc)
+        time.sleep(0.01)
+        self.run_sender()
+
+        timestamps = [datetime.fromisoformat(embed['timestamp']) for embed in self.attempts()]
+        self.assertEqual(len(timestamps), 2)
+        for timestamp in timestamps:
+            self.assertTrue(before <= timestamp <= after)
+
+    def test_logs_the_failure_detail(self):
+        unreadable = http_error(400)
+        unreadable.read = MagicMock(side_effect=OSError("reset"))
+        for error, detail in ((http_error(400, body=b'{"message":"invalid webhook"}'),
+                               'status 400: {"message":"invalid webhook"}'),
+                              (unreadable, 'status 400'),
+                              (TimeoutError("timed out"), 'TimeoutError: timed out')):
+            with self.subTest(detail=detail):
+                self.urlopen.side_effect = [error]
+                meross_iot_rest.notify_error("example")
+                with self.assertLogs(level='WARNING') as logs:
+                    self.run_sender()
+                self.assertTrue(logs.output[0].endswith(f"'example' not sent, giving up: {detail}"), logs.output[0])
+
+    def test_malformed_webhook_url_is_not_logged(self):
+        self.urlopen.side_effect = http.client.InvalidURL("'/api/web hooks/1/example-token'")
+        for url in ('discord.example/api/webhooks/1/example-token',  # Request raises ValueError
+                    'https://discord.example/api/web hooks/1/example-token'):
+            with self.subTest(url=url):
+                self.configure(DISCORD_WEBHOOK_URL=url)
+                meross_iot_rest.notify_error("example")
+                with self.assertLogs(level='WARNING') as logs:
+                    self.run_sender()
+                self.assertIn("check the Discord webhook URL", logs.output[0])
+                self.assertNotIn("example-token", logs.output[0])
+
+    def test_shutdown_warns_about_unsent_messages(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.configure(DISCORD_FLUSH_TIMEOUT=0.05, worker=MagicMock(), serve=MagicMock())
+        for sender, warned in ((release.wait, True), (lambda: None, False)):
+            with self.subTest(warned=warned), \
+                    patch('meross_iot_rest.run_discord_sender', sender), \
+                    patch('meross_iot_rest.signal.signal'), \
+                    patch('meross_iot_rest.logging.shutdown'), \
+                    patch('meross_iot_rest.os._exit') as mock_exit, \
+                    self.assertLogs(level='INFO') as logs:
+                meross_iot_rest.main()
+                mock_exit.assert_called_once_with(0)
+                self.assertEqual(any("before all Discord messages" in line for line in logs.output), warned)
+
+    def test_shutdown_ends_the_wait_and_tries_each_message_once(self):
+        self.configure(DISCORD_RETRY_MIN=30)
+        attempted = threading.Event()
+
+        def fail(*args, **kwargs):
+            attempted.set()
+            raise urllib.error.URLError("no network")
+
+        self.urlopen.side_effect = fail
+        meross_iot_rest.notify_error("first")
+        meross_iot_rest.notify_error("second")
+        sender = threading.Thread(target=meross_iot_rest.run_discord_sender, daemon=True)
+        sender.start()
+        self.assertTrue(attempted.wait(5))
+        time.sleep(0.05)  # let it start waiting
+        self.assertEqual(self.titles(), ["first"])
+
+        meross_iot_rest.shutdown_requested.set()
+        meross_iot_rest.notify_business_event("stopped", "message")
+        meross_iot_rest.discord_queue.put(None)
+        sender.join(timeout=1)
+        self.assertFalse(sender.is_alive())
+        self.assertEqual(self.titles(), ["first", "first", "second", "stopped"])
 
 
 class DeviceOperationTestCase(unittest.IsolatedAsyncioTestCase):

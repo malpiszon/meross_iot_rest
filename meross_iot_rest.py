@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import asyncio
+import http.client
 import json
 import logging
 import os
@@ -13,6 +14,7 @@ import urllib.request
 from queue import Queue
 from datetime import datetime, timedelta, timezone
 from importlib.metadata import version
+from typing import NamedTuple
 from get_docker_secret import get_docker_secret
 
 from flask import Flask, jsonify
@@ -85,6 +87,10 @@ LIVENESS_TIMEOUT = 60
 SUBMIT_TIMEOUT = 2
 WORKER_STOP_TIMEOUT = 4
 DISCORD_FLUSH_TIMEOUT = 2
+DISCORD_RETRY_MIN = 2
+DISCORD_RETRY_MAX = 30
+# Counted from the event, so that the messages queued during an outage don't each wait this long in turn.
+DISCORD_RETRY_FOR = 300
 
 # --- Logging ---
 logging_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
@@ -113,7 +119,16 @@ shutdown_requested = threading.Event()
 app = Flask(__name__)
 
 
-def send_discord_notification(title: str, message: str, color: int) -> None:
+class DiscordNotification(NamedTuple):
+    title: str
+    message: str
+    color: int
+    timestamp: datetime  # of the event, not of the delivery
+    deadline: float  # no retries after it; monotonic, since a time sync can move the clock after a boot
+
+
+def send_discord_notification(notification: DiscordNotification) -> None:
+    """Tries to send the message once; raises when that fails."""
     if not DISCORD_WEBHOOK_URL:
         return
 
@@ -121,11 +136,11 @@ def send_discord_notification(title: str, message: str, color: int) -> None:
         "username": APP_NAME,
         "embeds": [
             {
-                "title": title,
-                "description": message,
-                "color": color,
+                "title": notification.title,
+                "description": notification.message,
+                "color": notification.color,
                 "footer": {"text": f"{APP_NAME} {APP_VERSION} | {HOSTNAME}"},
-                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "timestamp": notification.timestamp.isoformat(),
             }
         ],
     }
@@ -140,43 +155,77 @@ def send_discord_notification(title: str, message: str, color: int) -> None:
         method="POST",
     )
 
+    with urllib.request.urlopen(request, timeout=5):
+        pass  # an error status raises HTTPError
+
+
+def describe_discord_error(error: Exception) -> str:
+    if isinstance(error, (ValueError, http.client.InvalidURL)):
+        # The text can contain the webhook URL, which includes its token.
+        return f"{type(error).__name__}, check the Discord webhook URL"
+    if not isinstance(error, urllib.error.HTTPError):
+        return f"{type(error).__name__}: {error}"
     try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            if response.status >= 400:
-                logging.warning("Discord notification failed with status %s.", response.status)
-    except urllib.error.HTTPError as e:
-        response_body = e.read().decode("utf-8", errors="replace").strip()
-        if response_body:
-            logging.warning(
-                "Discord notification failed with status %s: %s",
-                e.code,
-                response_body,
-            )
-        else:
-            logging.warning("Discord notification failed with status %s.", e.code)
-    except (urllib.error.URLError, TimeoutError, OSError) as e:
-        logging.warning(
-            "Discord notification could not be sent: %s: %s",
-            type(e).__name__,
-            e,
-        )
+        body = error.read().decode("utf-8", errors="replace").strip()
+    except Exception:
+        body = ""  # the status is enough
+    return f"status {error.code}: {body}" if body else f"status {error.code}"
+
+
+def discord_retry_delay(error: Exception, delay: float) -> float | None:
+    """Returns the seconds to wait before a retry, at least `delay`; None when a retry can't help."""
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code == 429:
+            try:
+                return max(delay, float(error.headers.get("Retry-After", 0)))
+            except ValueError:
+                return delay
+        return delay if error.code >= 500 else None
+    # urllib wraps DNS, connection and sending errors in URLError. Errors while waiting for the response
+    # come unwrapped; Discord may have posted the message by then, so a retry could duplicate it.
+    return delay if isinstance(error, urllib.error.URLError) else None
+
+
+def deliver_discord_notification(notification: DiscordNotification) -> None:
+    """Sends the message, retrying temporary failures until its deadline or a shutdown."""
+    delay = DISCORD_RETRY_MIN
+    while True:
+        # Read before the attempt: a shutdown during it still leaves one more.
+        last_attempt = shutdown_requested.is_set()
+        try:
+            send_discord_notification(notification)
+            return
+        except Exception as e:
+            reason = describe_discord_error(e)
+            wait = discord_retry_delay(e, delay)
+        if wait is None or last_attempt or time.monotonic() + wait > notification.deadline:
+            logging.warning(f"Discord message '{notification.title}' not sent, giving up: {reason}")
+            return
+        logging.info(f"Discord message '{notification.title}' not sent, next attempt in {wait:g} s: {reason}")
+        shutdown_requested.wait(wait)
+        delay = min(delay * 2, DISCORD_RETRY_MAX)
 
 
 def run_discord_sender() -> None:
     """Sends queued messages in order, until it gets None."""
     while (notification := discord_queue.get()) is not None:
         try:
-            send_discord_notification(*notification)
+            deliver_discord_notification(notification)
         except Exception as e:
             logging.warning(f"Discord notification failed: {type(e).__name__}: {e}")
 
 
+def queue_discord_notification(title: str, message: str, color: int) -> None:
+    discord_queue.put(DiscordNotification(
+        title, message, color, datetime.now(timezone.utc), time.monotonic() + DISCORD_RETRY_FOR))
+
+
 def notify_business_event(title: str, message: str) -> None:
-    discord_queue.put((title, message, DISCORD_COLOR_SUCCESS))
+    queue_discord_notification(title, message, DISCORD_COLOR_SUCCESS)
 
 
 def notify_error(title: str, message: str = "An error occurred. Check the application logs.") -> None:
-    discord_queue.put((title, message, DISCORD_COLOR_ERROR))
+    queue_discord_notification(title, message, DISCORD_COLOR_ERROR)
 
 
 def signal_handler(signum, frame):
@@ -473,7 +522,8 @@ class MerossWorker:
         self._notify_outage_if_due()
         if self._outage_notified:
             now = datetime.now(timezone.utc)
-            # The first message is lost when the outage is DNS or the internet, so this one has it all.
+            # The first message can be lost when a DNS or internet outage outlasts the retries,
+            # so this one has it all.
             notify_business_event("Meross connection restored",
                                   f"It was unavailable since {self._outage_since:%Y-%m-%d %H:%M:%S} UTC, "
                                   f"for {timedelta(seconds=round((now - self._outage_since).total_seconds()))}.")
@@ -656,6 +706,8 @@ def main():
         notify_business_event("App stopped", "The MerossIOT REST app is shutting down.")
         discord_queue.put(None)
         discord_thread.join(timeout=DISCORD_FLUSH_TIMEOUT)
+        if discord_thread.is_alive():
+            logging.warning("Shutting down before all Discord messages were sent.")
         logging.shutdown()
         # A normal exit would wait for a DNS lookup still running in asyncio's thread pool.
         os._exit(0)

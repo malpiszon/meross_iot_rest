@@ -1,5 +1,6 @@
 
 import asyncio
+import logging
 import threading
 import time
 import unittest
@@ -10,6 +11,7 @@ import tempfile
 import urllib.error
 from get_docker_secret import get_docker_secret
 import meross_iot_rest
+from meross_iot.manager import MerossManager
 from meross_iot.model.enums import OnlineStatus
 from meross_iot.model.exception import CommandTimeoutError
 from meross_iot.model.http.error_codes import ErrorCodes
@@ -153,6 +155,20 @@ class MerossIotRestTestCase(unittest.TestCase):
             'Discord notification failed with status 400: {"message":"invalid webhook"}',
             logs.output[0],
         )
+
+
+class LibraryLogFilterTestCase(unittest.IsolatedAsyncioTestCase):
+
+    async def test_drops_only_the_enrollment_failure(self):
+        device = MagicMock(online_status=OnlineStatus.OFFLINE, device_type='unknown', dev_name='example')
+
+        with self.assertLogs('meross_iot.manager', level='WARNING') as logs:
+            # The library's own code, so that a reworded message fails this test.
+            enrolled = await MerossManager._async_enroll_new_http_dev(MagicMock(), device)
+            logging.getLogger('meross_iot.manager').warning("Another warning")
+
+        self.assertIsNone(enrolled)
+        self.assertEqual(logs.output, ['WARNING:meross_iot.manager:Another warning'])
 
 
 class DiscordSenderTestCase(unittest.TestCase):
@@ -719,6 +735,25 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
         self.worker._manager = MagicMock(async_device_discovery=discovery)
         await self.worker._discover(1)
         self.assertGreaterEqual(tick_at_enrollment, listed_at)
+
+    async def test_logs_only_online_plugs_that_were_not_enrolled(self):
+        def plug(name, online_status):
+            device = MagicMock(device_type=FakePlug.type, uuid=name, online_status=online_status)
+            device.dev_name = name
+            return device
+
+        plugs = [plug('example-enrolled', OnlineStatus.ONLINE), plug('example-silent', OnlineStatus.ONLINE),
+                 plug('example-offline', OnlineStatus.OFFLINE)]
+        other = MagicMock(device_type='mss310', uuid='example-other', online_status=OnlineStatus.ONLINE)
+        self.worker._http_client = MagicMock(async_list_devices=AsyncMock(return_value=[*plugs, other]))
+        self.worker._manager = MagicMock(async_device_discovery=AsyncMock())
+        self.worker._manager.find_devices.return_value = plugs[:1]
+
+        with self.assertLogs(level='WARNING') as logs:
+            await self.worker._discover(1)
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('example-silent', logs.output[0])
 
     async def test_stop_interrupts_a_retry_delay(self):
         self.configure(LOGIN_RETRY_MIN=30)

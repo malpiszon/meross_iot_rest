@@ -27,4 +27,8 @@ USER worker
 WORKDIR /app
 COPY --chown=worker:worker meross_iot_rest.py .
 
+# Last, since it changes with every release.
+ARG APP_VERSION
+ENV APP_VERSION=${APP_VERSION}
+
 CMD ["python3", "meross_iot_rest.py"]

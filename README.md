@@ -37,7 +37,7 @@ Credentials are read from Docker secrets (files in `/run/secrets`). When a secre
 Other optional environment variables:
 
 - `MEROSS_API_BASE_URL` - defaults to `https://iotx-eu.meross.com`.
-- `APP_NAME` - name shown in Discord messages, defaults to `MerossIOT REST`.
+- `APP_NAME` - name shown in Discord messages, defaults to `MerossIOT REST`. Their footer also has the image version (`dev` when it isn't a release) and the hostname.
 
 ## Image tags
 

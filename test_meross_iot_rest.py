@@ -13,7 +13,9 @@ import meross_iot_rest
 from meross_iot.model.enums import OnlineStatus
 from meross_iot.model.exception import CommandTimeoutError
 from meross_iot.model.http.error_codes import ErrorCodes
-from meross_iot.model.http.exception import BadLoginException, HttpApiError, TokenExpiredException, WrongMFA
+from meross_iot.model.http.exception import (
+    BadLoginException, HttpApiError, TokenExpiredException, TooManyTokensException, WrongMFA,
+)
 from meross_iot.model.push.online import OnlinePushNotification
 from meross_iot_rest import app, MerossWorker
 
@@ -233,6 +235,10 @@ class FakePlug:
 
     async def async_update(self):
         await self.manager.mqtt_up.wait()  # like the library: no timeout of its own
+        if self.cloud.drop_during_update:
+            self.cloud.drop_during_update = False
+            await self.manager.drop()
+            raise CommandTimeoutError("no answer", self.uuid, 10)
         if not self.cloud.plug_online:
             raise CommandTimeoutError("no answer", self.uuid, 10)
         self.online_status = OnlineStatus.ONLINE
@@ -261,10 +267,12 @@ class FakeManager:
     def find_devices(self, device_type=None):
         return list(self.devices)
 
-    async def async_device_discovery(self):
-        self.cloud.discoveries += 1
-        if self.cloud.discovery_error:
-            raise self.cloud.discovery_error
+    async def async_device_discovery(self, cached_http_device_list=None):
+        if cached_http_device_list is None:
+            cached_http_device_list = await self.cloud.async_list_devices()
+        for device in cached_http_device_list:
+            if device.device_type != FakePlug.type:
+                await asyncio.sleep(0.05)  # enrolled one by one, waiting for each silent device
         if self.cloud.plug_online:
             if not self.devices:
                 self.devices.append(FakePlug(self, self.cloud))
@@ -289,6 +297,8 @@ class FakeCloud:
         self.login_error = None
         self.log_error = None
         self.discovery_error = None
+        self.drop_during_update = False
+        self.silent_devices = 0
         self.plug_online = True
         self.logins = 0
         self.logouts = 0
@@ -312,7 +322,13 @@ class FakeCloud:
     def __call__(self, cloud_credentials):
         async def logout():
             self.logouts += 1
-        return MagicMock(cloud=self, async_logout=logout)
+        return MagicMock(cloud=self, async_logout=logout, async_list_devices=self.async_list_devices)
+
+    async def async_list_devices(self):
+        self.discoveries += 1
+        if self.discovery_error:
+            raise self.discovery_error
+        return [MagicMock(device_type='mss310')] * self.silent_devices + [MagicMock(device_type=FakePlug.type)]
 
 
 class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
@@ -387,7 +403,9 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(delays, [2, 4, 8, 16, 30, 30])
 
     async def test_rejected_login_is_not_retried(self):
-        for error in (BadLoginException("wrong"), WrongMFA(), HttpApiError(ErrorCodes.CODE_INVALID_EMAIL)):
+        for error in (BadLoginException("wrong"), WrongMFA(), HttpApiError(ErrorCodes.CODE_INVALID_EMAIL),
+                      HttpApiError(ErrorCodes.CODE_MISSING_USER), HttpApiError(ErrorCodes.CODE_MISSING_PASSWORD),
+                      HttpApiError(ErrorCodes.USER_NAME_NOT_MATCHING)):
             with self.subTest(error=error):
                 self.cloud.login_error = error
                 self.cloud.logins = 0
@@ -424,6 +442,43 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
         await self.start()
         await self.until(lambda: self.cloud.logins >= 2)
 
+    async def test_throttled_login_waits_long_and_keeps_the_retry_delay(self):
+        self.configure(LOGIN_RETRY_MIN=2, LOGIN_RETRY_MAX=30)
+        errors = [TooManyTokensException("disabled"), HttpApiError(ErrorCodes.REQUESTED_TOO_FREQUENTLY),
+                  HttpApiError(ErrorCodes.API_TOP_LIMIT_REACHED), HttpApiError(ErrorCodes.OPERATION_IS_LOCKED),
+                  OSError("DNS timeout")]
+        self.cloud.login_error = errors[0]
+        delays = []
+
+        async def sleep(seconds):
+            delays.append(seconds)
+            if len(delays) == len(errors):
+                raise asyncio.CancelledError
+            self.cloud.login_error = errors[len(delays)]
+
+        with patch.object(self.worker, '_sleep', sleep), self.assertRaises(asyncio.CancelledError):
+            await self.worker.run()
+        self.assertEqual(delays, [1800, 1800, 1800, 1800, 2])
+
+    async def test_throttled_discovery_keeps_the_session_and_reports_the_plug(self):
+        self.configure(RELOGIN_AFTER=0.1)
+        await self.start_connected()
+        self.cloud.discovery_error = HttpApiError(ErrorCodes.REQUESTED_TOO_FREQUENTLY)
+        discoveries = self.cloud.discoveries
+        self.cloud.managers[0].devices[0].online_status = OnlineStatus.OFFLINE
+        await self.until(lambda: self.notify_error.called)
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.cloud.discoveries, discoveries + 1)
+        self.assertEqual(self.cloud.logins, 1)
+        self.assertEqual(self.error_titles(), ["Meross device unavailable"])
+
+    async def test_silent_devices_do_not_block_the_connection(self):
+        self.configure(DISCOVERY_TIMEOUT=0.1)
+        self.cloud.silent_devices = 5
+        await self.start_connected()
+        self.assertEqual(self.cloud.logins, 1)
+        self.assertTrue(await self.submit())
+
     async def test_failure_after_login_logs_out(self):
         self.cloud.log_error = OSError("reset")
         await self.start()
@@ -451,6 +506,20 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cloud.logins, 1)
         self.assertEqual(self.error_titles(), ["Meross unavailable"])
         self.notify_ok.assert_called_once()
+
+    async def test_drop_during_the_connection_check_is_not_a_connection(self):
+        await self.start_connected()
+        manager = self.cloud.managers[0]
+        await manager.drop()
+        self.cloud.drop_during_update = True
+        manager.mqtt_up.set()
+        await self.until(lambda: not self.cloud.drop_during_update)
+        await asyncio.sleep(0.1)
+        self.assertFalse(self.worker.connected)
+
+        manager.mqtt_up.set()
+        await self.until(lambda: self.worker.connected)
+        self.assertEqual(self.cloud.logins, 1)
 
     async def test_short_outage_is_silent_with_a_notification_threshold(self):
         self.configure(OUTAGE_NOTIFY_AFTER=60)
@@ -547,6 +616,40 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
         self.cloud.discovery_error = OSError("HTTP API down")
         await self.until(lambda: self.cloud.logins >= 2)
 
+    async def test_failed_lookup_is_retried_before_the_regular_interval(self):
+        self.configure(PLUG_LOOKUP_INTERVAL=300, PLUG_LOOKUP_RETRY_MIN=0.05)
+        await self.start_connected()
+        self.cloud.plug_online = False  # or the connection check would already bring it back
+        self.cloud.discovery_error = OSError("DNS timeout")
+        self.cloud.managers[0].devices[0].online_status = OnlineStatus.UNKNOWN
+        await self.until(lambda: self.worker._discovery_failing_since is not None)
+        self.cloud.plug_online = True
+        self.cloud.discovery_error = None
+        await self.until(lambda: self.worker._online_plug() is not None)
+        self.assertEqual(self.cloud.logins, 1)
+
+    async def test_failed_lookups_back_off_up_to_the_regular_interval(self):
+        self.configure(PLUG_LOOKUP_INTERVAL=300, PLUG_LOOKUP_RETRY_MIN=15, RELOGIN_AFTER=1000)
+        self.worker._manager = FakeManager(self.cloud('creds'))
+        self.worker._http_client = self.cloud('creds')
+        self.cloud.discovery_error = OSError("DNS timeout")
+        for failing_for, expected in ((0, 15), (60, 60), (500, 300)):
+            with self.subTest(failing_for=failing_for):
+                self.worker._discovery_failing_since = time.monotonic() - failing_for
+                self.assertAlmostEqual(await self.worker._look_for_plug(), expected, delta=1)
+
+    async def test_plug_back_by_a_push_clears_the_discovery_failure(self):
+        # The lookups are far apart, so only the push can clear it.
+        self.configure(PLUG_LOOKUP_INTERVAL=300, PLUG_LOOKUP_RETRY_MIN=300)
+        await self.start_connected()
+        plug = self.cloud.managers[0].devices[0]
+        self.cloud.plug_online = False
+        self.cloud.discovery_error = OSError("HTTP API down")
+        plug.online_status = OnlineStatus.OFFLINE
+        await self.until(lambda: self.worker._discovery_failing_since is not None)
+        plug.online_status = OnlineStatus.ONLINE
+        await self.until(lambda: self.worker._discovery_failing_since is None)
+
     async def test_commands_from_before_a_drop_never_run(self):
         await self.start_connected()
         self.cloud.command_gate.clear()
@@ -582,6 +685,25 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.worker.is_alive())
         await self.worker._stop()
         self.assertFalse(self.worker.is_alive())
+
+    async def test_slow_device_list_leaves_the_mqtt_connect_the_whole_liveness_timeout(self):
+        listed_at = None
+        tick_at_enrollment = None
+
+        async def list_devices():
+            nonlocal listed_at
+            await asyncio.sleep(0.05)
+            listed_at = time.monotonic()
+            return []
+
+        async def discovery(cached_http_device_list):
+            nonlocal tick_at_enrollment
+            tick_at_enrollment = self.worker._last_tick
+
+        self.worker._http_client = MagicMock(async_list_devices=list_devices)
+        self.worker._manager = MagicMock(async_device_discovery=discovery)
+        await self.worker._discover(1)
+        self.assertGreaterEqual(tick_at_enrollment, listed_at)
 
     async def test_stop_interrupts_a_retry_delay(self):
         self.configure(LOGIN_RETRY_MIN=30)

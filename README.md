@@ -14,7 +14,7 @@ Starts a Meross Manager infinite loop that executes operations received from RES
   - `on`, `off`, `toggle` operations supported.
 - Credentials taken from Docker secrets, with environment variables as a fallback (`get-docker-secret` lib).
 - Optional Discord notifications for app lifecycle events, outages of a minute or longer and important errors.
-- Recovers from Meross and network outages without a restart. Wrong credentials are not retried, since that could lock the account: fix them and restart the app.
+- Recovers from Meross and network outages without a restart. Wrong credentials are not retried, since that could lock the account: fix them and restart the app. When Meross throttles or locks the account, the next login waits 30 minutes.
 
 ## Endpoints
 

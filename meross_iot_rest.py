@@ -19,7 +19,9 @@ from meross_iot.manager import MerossManager
 from meross_iot.model.enums import OnlineStatus
 from meross_iot.model.exception import CommandError, CommandTimeoutError
 from meross_iot.model.http.error_codes import ErrorCodes
-from meross_iot.model.http.exception import BadLoginException, HttpApiError, TokenExpiredException
+from meross_iot.model.http.exception import (
+    BadLoginException, HttpApiError, TokenExpiredException, TooManyTokensException,
+)
 from meross_iot.model.push.online import OnlinePushNotification
 from waitress import serve
 
@@ -33,15 +35,25 @@ DISCORD_COLOR_ERROR = 0xE74C3C
 PLUG_TYPE = "mss620"  # a specific model with two outlets
 # Rejected credentials that the library reports as a generic HttpApiError, not a BadLoginException.
 REJECTED_LOGIN_CODES = {
+    ErrorCodes.CODE_MISSING_USER,
+    ErrorCodes.CODE_MISSING_PASSWORD,
     ErrorCodes.CODE_DISABLED_OR_DELETED_ACCOUNT,
     ErrorCodes.CODE_INVALID_EMAIL,
     ErrorCodes.CODE_BAD_PASSWORD_FORMAT,
     ErrorCodes.CODE_WRONG_EMAIL,
+    ErrorCodes.USER_NAME_NOT_MATCHING,
+}
+# Meross limits or locks the account: retrying soon can prolong it.
+THROTTLED_CODES = {
+    ErrorCodes.REQUESTED_TOO_FREQUENTLY,
+    ErrorCodes.OPERATION_IS_LOCKED,
+    ErrorCodes.API_TOP_LIMIT_REACHED,
 }
 
 # --- Timings, in seconds ---
 LOGIN_RETRY_MIN = 2
 LOGIN_RETRY_MAX = 30
+THROTTLED_RETRY = 1800
 # A session that lasted this long resets the login retry delay.
 STABLE_SESSION = 60
 # Without a connection for this long, stop waiting for the library's reconnect and log in again.
@@ -49,6 +61,8 @@ RELOGIN_AFTER = 300
 RECONNECT_CHECK_PAUSE = 15
 # Meross suspends accounts for too many HTTP calls, and its limits are undocumented.
 PLUG_LOOKUP_INTERVAL = 300
+# First retry of a failed lookup; the next ones back off up to PLUG_LOOKUP_INTERVAL.
+PLUG_LOOKUP_RETRY_MIN = 15
 # A shorter outage, of Meross or the plug, is only logged: nobody can do much about a flaky connection.
 OUTAGE_NOTIFY_AFTER = 60
 # A command not finished this long after its request is dropped.
@@ -185,6 +199,11 @@ class LoginRejectedError(Exception):
     """Missing or wrong credentials: retrying can't help."""
 
 
+def is_throttled(error: Exception) -> bool:
+    return (isinstance(error, TooManyTokensException)
+            or isinstance(error, HttpApiError) and error.error_code in THROTTLED_CODES)
+
+
 class MerossWorker:
     """Keeps the Meross session alive and runs the commands.
 
@@ -260,6 +279,7 @@ class MerossWorker:
         delay = LOGIN_RETRY_MIN
         while True:
             connected_at = None
+            throttled = False
             try:
                 await self._connect()
                 connected_at = time.monotonic()
@@ -274,11 +294,16 @@ class MerossWorker:
                 break
             except Exception as e:
                 logging.error(f"Meross session failed: {type(e).__name__}: {e}")
+                throttled = is_throttled(e)
                 self._mark_lost()
             finally:
                 await self._close_session()
             if connected_at is not None and time.monotonic() - connected_at >= STABLE_SESSION:
                 delay = LOGIN_RETRY_MIN
+            if throttled:
+                logging.warning(f"Meross is throttling the account, next login in {THROTTLED_RETRY} s.")
+                await self._sleep(THROTTLED_RETRY)
+                continue
             logging.info(f"Next Meross login in {delay} s.")
             await self._sleep(delay)
             delay = min(delay * 2, LOGIN_RETRY_MAX)
@@ -335,8 +360,7 @@ class MerossWorker:
             else:
                 self._drop_commands()
                 if time.monotonic() >= next_lookup:
-                    await self._look_for_plug()
-                    next_lookup = time.monotonic() + PLUG_LOOKUP_INTERVAL
+                    next_lookup = await self._look_for_plug() + time.monotonic()
                     continue
                 self._notify_plug_missing_if_due()
 
@@ -374,29 +398,40 @@ class MerossWorker:
     async def _discover(self, timeout: float) -> None:
         self._tick()
         async with asyncio.timeout(timeout):
-            await self._manager.async_device_discovery()
+            # The library enrolls new devices one by one and waits 10 s for each that doesn't answer,
+            # so other devices could use up the whole timeout.
+            devices = await self._http_client.async_list_devices()
+            # The library's first MQTT connect blocks the event loop, so no timeout can interrupt it:
+            # leave it the whole LIVENESS_TIMEOUT.
+            self._tick()
+            await self._manager.async_device_discovery(
+                cached_http_device_list=[device for device in devices if device.device_type == PLUG_TYPE])
         self._tick()
 
     async def _check_connection(self) -> bool:
         """Tells whether Meross can be reached, waiting a moment for the library to reconnect."""
         self._tick()
+        self._dropped = False
         devices = self._manager.find_devices()
         try:
             if not devices:
                 # The library opens the MQTT connection for the first online device, so without
                 # one the HTTP API is all there is to check.
                 await self._discover(CONNECTION_CHECK_TIMEOUT)
-                return True
-            async with asyncio.timeout(CONNECTION_CHECK_TIMEOUT):
-                await devices[0].async_update()
+            else:
+                async with asyncio.timeout(CONNECTION_CHECK_TIMEOUT):
+                    await devices[0].async_update()
         except (CommandTimeoutError, CommandError):
             pass  # sent through the broker, only the device didn't answer properly
         except TokenExpiredException:
             raise
         except Exception as e:
+            if is_throttled(e):
+                raise
             logging.info(f"No Meross connection: {type(e).__name__}: {e}")
             return False
-        return True
+        # An unanswered command looks the same when the connection dropped again while waiting.
+        return not self._dropped
 
     async def _on_push(self, notification, devices, manager) -> None:
         # The library reports a dropped MQTT connection as an UNKNOWN status of each device;
@@ -446,25 +481,35 @@ class MerossWorker:
         plug = plugs.get(self._plug_uuid)
         return plug if plug is not None and plug.online_status == OnlineStatus.ONLINE else None
 
-    async def _look_for_plug(self) -> None:
+    async def _look_for_plug(self) -> float:
+        """Runs a discovery and returns the number of seconds to wait before the next one."""
         try:
             await self._discover(DISCOVERY_TIMEOUT)
         except TokenExpiredException:
             raise
         except Exception as e:
             logging.warning(f"Device discovery failed: {type(e).__name__}: {e}")
+            if is_throttled(e):
+                # A new session can't help. In this one, the plug can still come back by a push.
+                self._mark_plug_missing()
+                return THROTTLED_RETRY
             if self.connected and not await self._check_connection():
                 self._mark_lost()
             self._discovery_failing_since = self._discovery_failing_since or time.monotonic()
-            if time.monotonic() - self._discovery_failing_since >= RELOGIN_AFTER:
+            failing_for = time.monotonic() - self._discovery_failing_since
+            if failing_for >= RELOGIN_AFTER:
                 raise ConnectionError("The device discovery keeps failing, logging in again.") from e
-            return
+            return min(max(failing_for, PLUG_LOOKUP_RETRY_MIN), PLUG_LOOKUP_INTERVAL)
         self._discovery_failing_since = None
         if self.connected and self._online_plug() is None:
-            if self._plug_missing_since is None:
-                self._plug_missing_since = time.monotonic()
-                logging.error(f"There isn't exactly one online {PLUG_TYPE} device.")
-            self._notify_plug_missing_if_due()
+            self._mark_plug_missing()
+        return PLUG_LOOKUP_INTERVAL
+
+    def _mark_plug_missing(self) -> None:
+        if self._plug_missing_since is None:
+            self._plug_missing_since = time.monotonic()
+            logging.error(f"There isn't exactly one online {PLUG_TYPE} device.")
+        self._notify_plug_missing_if_due()
 
     def _notify_plug_missing_if_due(self) -> None:
         if (self._plug_missing_since is not None and not self._plug_missing_notified
@@ -480,6 +525,7 @@ class MerossWorker:
             notify_business_event("Meross device available", "The supported Meross device is online.")
         self._plug_missing_since = None
         self._plug_missing_notified = False
+        self._discovery_failing_since = None
 
     # --- Commands ---
 

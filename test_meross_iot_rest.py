@@ -495,6 +495,36 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.cloud.logins, 1)
         self.assertEqual(self.error_titles(), ["Meross device unavailable"])
 
+    async def test_short_plug_gap_is_silent(self):
+        self.configure(OUTAGE_NOTIFY_AFTER=60)
+        await self.start_connected()
+        self.cloud.plug_online = False
+        self.cloud.managers[0].devices[0].online_status = OnlineStatus.OFFLINE
+        self.assertFalse(await self.submit())
+        await self.until(lambda: self.worker._plug_missing_since is not None)
+        self.assertTrue(self.worker.connected)
+
+        self.cloud.plug_online = True
+        await self.until(lambda: self.worker._plug_missing_since is None)
+        self.assertTrue(await self.submit())
+        self.notify_error.assert_not_called()
+        self.notify_ok.assert_not_called()
+
+    async def test_long_plug_gap_is_notified_after_the_threshold(self):
+        # No second lookup: the message must not wait for one.
+        self.configure(OUTAGE_NOTIFY_AFTER=0.3, PLUG_LOOKUP_INTERVAL=300)
+        await self.start_connected()
+        plug = self.cloud.managers[0].devices[0]
+        self.cloud.plug_online = False
+        plug.online_status = OnlineStatus.OFFLINE
+        await self.until(lambda: self.worker._plug_missing_since is not None)
+        self.notify_error.assert_not_called()
+        await self.until(lambda: self.notify_error.called)
+        plug.online_status = OnlineStatus.ONLINE
+        await self.until(lambda: self.notify_ok.called)
+        self.assertEqual(self.error_titles(), ["Meross device unavailable"])
+        self.notify_ok.assert_called_once()
+
     async def test_lost_connection_is_noticed_without_any_device(self):
         self.cloud.plug_online = False
         await self.start_connected()

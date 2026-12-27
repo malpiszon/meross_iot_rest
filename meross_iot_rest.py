@@ -49,7 +49,7 @@ RELOGIN_AFTER = 300
 RECONNECT_CHECK_PAUSE = 15
 # Meross suspends accounts for too many HTTP calls, and its limits are undocumented.
 PLUG_LOOKUP_INTERVAL = 300
-# A shorter outage is only logged: nobody can do much about a flaky connection.
+# A shorter outage, of Meross or the plug, is only logged: nobody can do much about a flaky connection.
 OUTAGE_NOTIFY_AFTER = 60
 # A command not finished this long after its request is dropped.
 COMMAND_MAX_AGE = 15
@@ -207,7 +207,8 @@ class MerossWorker:
         self._outage_notified = False
         self._discovery_failing_since = None
         self._plug_uuid = None
-        self._plug_missing = False
+        self._plug_missing_since = None
+        self._plug_missing_notified = False
 
     # --- Called from other threads ---
 
@@ -322,6 +323,7 @@ class MerossWorker:
                     return
                 if await self._check_connection():
                     self._mark_connected()
+                    next_lookup = 0.0  # the plug's status may be stale
                 else:
                     await self._sleep(RECONNECT_CHECK_PAUSE)
                 continue
@@ -336,6 +338,7 @@ class MerossWorker:
                     await self._look_for_plug()
                     next_lookup = time.monotonic() + PLUG_LOOKUP_INTERVAL
                     continue
+                self._notify_plug_missing_if_due()
 
             try:
                 command = await asyncio.wait_for(self._commands.get(), timeout=1)
@@ -457,17 +460,26 @@ class MerossWorker:
                 raise ConnectionError("The device discovery keeps failing, logging in again.") from e
             return
         self._discovery_failing_since = None
-        if self.connected and self._online_plug() is None and not self._plug_missing:
-            self._plug_missing = True
-            logging.error(f"There isn't exactly one online {PLUG_TYPE} device.")
+        if self.connected and self._online_plug() is None:
+            if self._plug_missing_since is None:
+                self._plug_missing_since = time.monotonic()
+                logging.error(f"There isn't exactly one online {PLUG_TYPE} device.")
+            self._notify_plug_missing_if_due()
+
+    def _notify_plug_missing_if_due(self) -> None:
+        if (self._plug_missing_since is not None and not self._plug_missing_notified
+                and time.monotonic() - self._plug_missing_since >= OUTAGE_NOTIFY_AFTER):
+            self._plug_missing_notified = True
             notify_error("Meross device unavailable",
                          "The app needs exactly one supported online Meross device. It keeps looking for it.")
 
     def _mark_plug_found(self) -> None:
-        if self._plug_missing:
-            self._plug_missing = False
+        if self._plug_missing_since is not None:
             logging.info(f"The {PLUG_TYPE} device is online.")
+        if self._plug_missing_notified:
             notify_business_event("Meross device available", "The supported Meross device is online.")
+        self._plug_missing_since = None
+        self._plug_missing_notified = False
 
     # --- Commands ---
 

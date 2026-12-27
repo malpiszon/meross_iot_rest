@@ -93,6 +93,18 @@ for h in root_logger.handlers[:]:
     h.setFormatter(logging_formatter)
 root_logger.setLevel(logging.INFO)
 
+
+def is_not_enrollment_failure(record: logging.LogRecord) -> bool:
+    """Drops the library's warning about devices it can't enroll, which it logs on every connect.
+
+    Its own discovery covers the whole account, including devices this app doesn't use. A missing
+    plug is logged by the app itself.
+    """
+    return "Failed to enroll device" not in str(record.msg)
+
+
+logging.getLogger('meross_iot.manager').addFilter(is_not_enrollment_failure)
+
 # --- Discord messages, sent by their own thread so that a slow webhook blocks nothing ---
 discord_queue: Queue = Queue()
 # --- Set on the first shutdown signal ---

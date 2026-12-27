@@ -1,5 +1,6 @@
 
 import asyncio
+import logging
 import threading
 import time
 import unittest
@@ -10,6 +11,7 @@ import tempfile
 import urllib.error
 from get_docker_secret import get_docker_secret
 import meross_iot_rest
+from meross_iot.manager import MerossManager
 from meross_iot.model.enums import OnlineStatus
 from meross_iot.model.exception import CommandTimeoutError
 from meross_iot.model.http.error_codes import ErrorCodes
@@ -153,6 +155,20 @@ class MerossIotRestTestCase(unittest.TestCase):
             'Discord notification failed with status 400: {"message":"invalid webhook"}',
             logs.output[0],
         )
+
+
+class LibraryLogFilterTestCase(unittest.IsolatedAsyncioTestCase):
+
+    async def test_drops_only_the_enrollment_failure(self):
+        device = MagicMock(online_status=OnlineStatus.OFFLINE, device_type='unknown', dev_name='example')
+
+        with self.assertLogs('meross_iot.manager', level='WARNING') as logs:
+            # The library's own code, so that a reworded message fails this test.
+            enrolled = await MerossManager._async_enroll_new_http_dev(MagicMock(), device)
+            logging.getLogger('meross_iot.manager').warning("Another warning")
+
+        self.assertIsNone(enrolled)
+        self.assertEqual(logs.output, ['WARNING:meross_iot.manager:Another warning'])
 
 
 class DiscordSenderTestCase(unittest.TestCase):

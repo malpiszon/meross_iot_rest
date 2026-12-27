@@ -3,13 +3,16 @@ import asyncio
 import json
 import logging
 import os
+import platform
 import signal
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
 from queue import Queue
 from datetime import datetime, timedelta, timezone
+from importlib.metadata import version
 from get_docker_secret import get_docker_secret
 
 from flask import Flask, jsonify
@@ -30,6 +33,10 @@ PASSWORD = get_docker_secret('meross_password')
 DISCORD_WEBHOOK_URL = get_docker_secret('discord_webhook_url')
 API_BASE_URL = os.environ.get('MEROSS_API_BASE_URL', 'https://iotx-eu.meross.com')  # Default URL
 APP_NAME = os.environ.get('APP_NAME', 'MerossIOT REST')
+# Set at the image build; empty when the build isn't a release.
+APP_VERSION = os.environ.get('APP_VERSION') or 'dev'
+# The pod name on Kubernetes: two pods run side by side during a rollout.
+HOSTNAME = socket.gethostname()
 DISCORD_COLOR_SUCCESS = 0x2ECC71
 DISCORD_COLOR_ERROR = 0xE74C3C
 PLUG_TYPE = "mss620"  # a specific model with two outlets
@@ -105,7 +112,7 @@ def send_discord_notification(title: str, message: str, color: int) -> None:
                 "title": title,
                 "description": message,
                 "color": color,
-                "footer": {"text": APP_NAME},
+                "footer": {"text": f"{APP_NAME} {APP_VERSION} | {HOSTNAME}"},
                 "timestamp": datetime.now(timezone.utc).isoformat(),
             }
         ],
@@ -116,7 +123,7 @@ def send_discord_notification(title: str, message: str, color: int) -> None:
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "User-Agent": "meross-iot-rest/1.0",
+            "User-Agent": f"meross-iot-rest/{APP_VERSION}",
         },
         method="POST",
     )
@@ -192,7 +199,8 @@ async def devices_operation_async(device, operation, socket_no):
             notify_error("Invalid Meross operation requested", "An unsupported device operation was requested.")
     except Exception as e:
         logging.exception(f"Error during devices operation: {e}")
-        notify_error("Meross device operation failed")
+        notify_error("Meross device operation failed",
+                     f"{operation}, socket {socket_no}: {type(e).__name__}. Check the application logs.")
 
 
 class LoginRejectedError(Exception):
@@ -606,10 +614,11 @@ def sockets_operation(operation, socket_no=0):
 
 
 def main():
-    logging.info("Starting the app.")
+    library_versions = f"MerossIot {version('meross_iot')}, Python {platform.python_version()}"
+    logging.info(f"Starting the app, version {APP_VERSION} ({library_versions}).")
     discord_thread = threading.Thread(target=run_discord_sender, daemon=True)
     discord_thread.start()
-    notify_business_event("App started", "The MerossIOT REST app has started.")
+    notify_business_event("App started", f"The MerossIOT REST app has started.\n{library_versions}")
     signal.signal(signal.SIGTERM, signal_handler)
     signal.signal(signal.SIGINT, signal_handler)
     loop = asyncio.new_event_loop()

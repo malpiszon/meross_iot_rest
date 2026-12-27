@@ -3,7 +3,7 @@ import asyncio
 import threading
 import time
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch, AsyncMock, MagicMock
 import json
 import os
 import tempfile
@@ -106,7 +106,9 @@ class MerossIotRestTestCase(unittest.TestCase):
         mock_urlopen.return_value = mock_response
 
         with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
-                patch('meross_iot_rest.APP_NAME', 'Meross Test App'):
+                patch('meross_iot_rest.APP_NAME', 'Meross Test App'), \
+                patch('meross_iot_rest.APP_VERSION', '1.2.3'), \
+                patch('meross_iot_rest.HOSTNAME', 'example-pod'):
             meross_iot_rest.send_discord_notification(
                 "Meross initialization failed", "An error occurred. Check the application logs.", 0)
 
@@ -115,7 +117,8 @@ class MerossIotRestTestCase(unittest.TestCase):
         self.assertEqual(payload["username"], "Meross Test App")
         self.assertEqual(payload["embeds"][0]["title"], "Meross initialization failed")
         self.assertEqual(payload["embeds"][0]["description"], "An error occurred. Check the application logs.")
-        self.assertEqual(payload["embeds"][0]["footer"]["text"], "Meross Test App")
+        self.assertEqual(payload["embeds"][0]["footer"]["text"], "Meross Test App 1.2.3 | example-pod")
+        self.assertEqual(request.get_header("User-agent"), "meross-iot-rest/1.2.3")
 
     @patch('meross_iot_rest.urllib.request.urlopen')
     def test_discord_notification_logs_connection_failure_detail(self, mock_urlopen):
@@ -162,6 +165,18 @@ class DiscordSenderTestCase(unittest.TestCase):
             meross_iot_rest.run_discord_sender()
 
         self.assertEqual([call.args[0] for call in send.call_args_list], ["first", "second"])
+
+
+class DeviceOperationTestCase(unittest.IsolatedAsyncioTestCase):
+
+    async def test_failure_notification_names_the_operation_but_not_the_error_text(self):
+        device = MagicMock(async_update=AsyncMock(side_effect=CommandTimeoutError("private", "example", 1)))
+
+        with patch('meross_iot_rest.notify_error') as notify_error, self.assertLogs(level='ERROR'):
+            await meross_iot_rest.devices_operation_async(device, 'toggle', 1)
+
+        notify_error.assert_called_once_with(
+            "Meross device operation failed", "toggle, socket 1: CommandTimeoutError. Check the application logs.")
 
 
 class CredentialSourceTestCase(unittest.TestCase):

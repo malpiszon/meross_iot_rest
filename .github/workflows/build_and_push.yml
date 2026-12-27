@@ -384,6 +384,7 @@ jobs:
           platforms: linux/amd64,linux/arm64,linux/arm/v7
           build-args: |
             MEROSSIOT_VERSION=${{ needs.plan.outputs.merossiot_version }}
+            APP_VERSION=${{ needs.reserve.outputs.version }}
           pull: true
           push: ${{ needs.plan.outputs.publish == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}

@@ -5,11 +5,11 @@ import logging
 import os
 import signal
 import threading
+import time
 import urllib.error
 import urllib.request
-from queue import Queue, Empty
-from datetime import datetime, timezone
-from typing import Tuple
+from queue import Queue
+from datetime import datetime, timedelta, timezone
 from get_docker_secret import get_docker_secret
 
 from flask import Flask, jsonify
@@ -17,6 +17,10 @@ from meross_iot.controller.device import BaseDevice
 from meross_iot.http_api import MerossHttpClient
 from meross_iot.manager import MerossManager
 from meross_iot.model.enums import OnlineStatus
+from meross_iot.model.exception import CommandError, CommandTimeoutError
+from meross_iot.model.http.error_codes import ErrorCodes
+from meross_iot.model.http.exception import BadLoginException, HttpApiError, TokenExpiredException
+from meross_iot.model.push.online import OnlinePushNotification
 from waitress import serve
 
 EMAIL = get_docker_secret('meross_email')
@@ -26,6 +30,40 @@ API_BASE_URL = os.environ.get('MEROSS_API_BASE_URL', 'https://iotx-eu.meross.com
 APP_NAME = os.environ.get('APP_NAME', 'MerossIOT REST')
 DISCORD_COLOR_SUCCESS = 0x2ECC71
 DISCORD_COLOR_ERROR = 0xE74C3C
+PLUG_TYPE = "mss620"  # a specific model with two outlets
+# Rejected credentials that the library reports as a generic HttpApiError, not a BadLoginException.
+REJECTED_LOGIN_CODES = {
+    ErrorCodes.CODE_DISABLED_OR_DELETED_ACCOUNT,
+    ErrorCodes.CODE_INVALID_EMAIL,
+    ErrorCodes.CODE_BAD_PASSWORD_FORMAT,
+    ErrorCodes.CODE_WRONG_EMAIL,
+}
+
+# --- Timings, in seconds ---
+LOGIN_RETRY_MIN = 2
+LOGIN_RETRY_MAX = 30
+# A session that lasted this long resets the login retry delay.
+STABLE_SESSION = 60
+# Without a connection for this long, stop waiting for the library's reconnect and log in again.
+RELOGIN_AFTER = 300
+RECONNECT_CHECK_PAUSE = 15
+# Meross suspends accounts for too many HTTP calls, and its limits are undocumented.
+PLUG_LOOKUP_INTERVAL = 300
+# A shorter outage is only logged: nobody can do much about a flaky connection.
+OUTAGE_NOTIFY_AFTER = 60
+# A command not finished this long after its request is dropped.
+COMMAND_MAX_AGE = 15
+# The library has no timeouts of its own for these. Each must stay well below LIVENESS_TIMEOUT,
+# since the worker loop doesn't tick while it waits for one.
+LOGIN_TIMEOUT = 30
+DISCOVERY_TIMEOUT = 40
+CONNECTION_CHECK_TIMEOUT = 15
+LOGOUT_TIMEOUT = 3
+LIVENESS_TIMEOUT = 60
+# Together with LOGOUT_TIMEOUT, these keep the shutdown under the usual 10 s stop grace period.
+SUBMIT_TIMEOUT = 2
+WORKER_STOP_TIMEOUT = 4
+DISCORD_FLUSH_TIMEOUT = 2
 
 # --- Logging ---
 logging_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
@@ -34,12 +72,10 @@ for h in root_logger.handlers[:]:
     h.setFormatter(logging_formatter)
 root_logger.setLevel(logging.INFO)
 
-# --- Queue for device operations ---
-device_operations_queue: Queue = Queue()
+# --- Discord messages, sent by their own thread so that a slow webhook blocks nothing ---
+discord_queue: Queue = Queue()
 # --- Set on the first shutdown signal ---
 shutdown_requested = threading.Event()
-# --- Meross initialization flag ---
-meross_initialized = False
 
 app = Flask(__name__)
 
@@ -93,12 +129,21 @@ def send_discord_notification(title: str, message: str, color: int) -> None:
         )
 
 
+def run_discord_sender() -> None:
+    """Sends queued messages in order, until it gets None."""
+    while (notification := discord_queue.get()) is not None:
+        try:
+            send_discord_notification(*notification)
+        except Exception as e:
+            logging.warning(f"Discord notification failed: {type(e).__name__}: {e}")
+
+
 def notify_business_event(title: str, message: str) -> None:
-    send_discord_notification(title, message, DISCORD_COLOR_SUCCESS)
+    discord_queue.put((title, message, DISCORD_COLOR_SUCCESS))
 
 
 def notify_error(title: str, message: str = "An error occurred. Check the application logs.") -> None:
-    send_discord_notification(title, message, DISCORD_COLOR_ERROR)
+    discord_queue.put((title, message, DISCORD_COLOR_ERROR))
 
 
 def signal_handler(signum, frame):
@@ -114,23 +159,6 @@ def signal_handler(signum, frame):
 def run_asyncio_loop_forever(asyncio_loop):
     asyncio.set_event_loop(asyncio_loop)
     asyncio_loop.run_forever()
-
-
-def get_device(manager: MerossManager) -> BaseDevice | None:
-    # device_type="mss620" - this is a specific model with two outlets.
-    devices = manager.find_devices(device_type="mss620", online_status=OnlineStatus.ONLINE)
-
-    if not devices:
-        logging.error(f"No Meross devices found.")
-        notify_error("Meross device unavailable", "No supported online Meross device was found.")
-        return None
-
-    if len(devices) != 1:
-        logging.error(f"Found {len(devices)} devices - should be one.")
-        notify_error("Meross device configuration issue", "More than one supported online Meross device was found.")
-        return None
-
-    return devices[0]
 
 
 async def devices_operation_async(device, operation, socket_no):
@@ -153,71 +181,328 @@ async def devices_operation_async(device, operation, socket_no):
         notify_error("Meross device operation failed")
 
 
-async def initialise_meross() -> Tuple[MerossManager, MerossHttpClient]:
-    global meross_initialized
-    logging.info("Starting Meross main loop.")
-    try:
-        if not EMAIL:
-            logging.error("Meross email not set.")
-            raise ValueError("Meross email not set.")
-        if not PASSWORD:
-            logging.error("Meross password not set.")
-            raise ValueError("Meross password not set.")
-        http_api_client = await MerossHttpClient.async_from_user_password(
-            api_base_url=API_BASE_URL,
-            email=EMAIL,
-            password=PASSWORD
-        )
-        manager = MerossManager(http_client=http_api_client)
-
-        await manager.async_device_discovery()
-        logging.info("Meross connection initialized successfully.")
-        meross_initialized = True
-
-        return manager, http_api_client
-    except Exception as e:
-        logging.error(f"Failed to initialize Meross connection: {e}")
-        meross_initialized = False
-        notify_error("Meross initialization failed", "The app could not initialize the Meross connection.")
-        raise
+class LoginRejectedError(Exception):
+    """Missing or wrong credentials: retrying can't help."""
 
 
-async def run_main_meross_loop(manager: MerossManager):
-    device = get_device(manager)  # for now only 1 device supported: mss620
+class MerossWorker:
+    """Keeps the Meross session alive and runs the commands.
 
-    logging.info("Starting main Meross operations loop.")
-    while device and not shutdown_requested.is_set():
+    All state changes happen on the asyncio loop's thread, so they need no locks. Other threads
+    only call submit() and is_alive(), and read `connected`.
+    """
+
+    def __init__(self):
+        self.connected = False
+        self._loop = None
+        self._task = None
+        self._last_tick = None
+        self._commands = asyncio.Queue()
+        self._operation = None  # task of the command being run
+        self._http_client = None
+        self._manager = None
+        self._dropped = False  # the MQTT connection dropped at least once in this session
+        self._lost_at = 0.0
+        self._outage_since = None
+        self._outage_notified = False
+        self._discovery_failing_since = None
+        self._plug_uuid = None
+        self._plug_missing = False
+
+    # --- Called from other threads ---
+
+    def start(self, asyncio_loop) -> None:
+        self._loop = asyncio_loop
+        self._tick()
+        self._task = asyncio.run_coroutine_threadsafe(self._start(), asyncio_loop).result()
+
+    def stop(self) -> None:
+        asyncio.run_coroutine_threadsafe(self._stop(), self._loop).result(timeout=WORKER_STOP_TIMEOUT)
+
+    def is_alive(self) -> bool:
+        return (self._task is not None and not self._task.done()
+                and time.monotonic() - self._last_tick < LIVENESS_TIMEOUT)
+
+    def submit(self, operation: str, socket_no: int) -> bool:
+        """Queues a command; False when it can't be run now."""
+        if self._loop is None:
+            return False
+        future = asyncio.run_coroutine_threadsafe(self._enqueue(operation, socket_no), self._loop)
         try:
-            operation, socket_no = device_operations_queue.get(timeout=1)
-            logging.info(f"Handling operation: {operation}, socket: {socket_no}, device: {device.type}")
-            await devices_operation_async(device, operation, socket_no)
-            device_operations_queue.task_done()
-        except Empty:
-            pass
-        except Exception as e:
-            logging.error(f"Error handling device operation: {e}")
-            notify_error("Meross operation handling failed")
+            return future.result(timeout=SUBMIT_TIMEOUT)
+        except TimeoutError:
+            future.cancel()
+            return False
 
+    # --- Worker loop ---
 
-async def stop_meross(manager: MerossManager, http_api_client: MerossHttpClient):
-    global meross_initialized
-    logging.info("Stopping Meross main loop.")
-    try:
-        meross_initialized = False
+    async def _start(self) -> asyncio.Task:
+        return asyncio.create_task(self.run())
+
+    async def _stop(self) -> None:
+        self._task.cancel()
+        await asyncio.wait({self._task})
+
+    def _tick(self) -> None:
+        self._last_tick = time.monotonic()
+        self._notify_outage_if_due()
+
+    async def _sleep(self, seconds: float) -> None:
+        """Sleeps, but keeps ticking."""
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            self._tick()
+            await asyncio.sleep(min(left, 1))
+        self._tick()
+
+    async def run(self) -> None:
+        delay = LOGIN_RETRY_MIN
+        while True:
+            connected_at = None
+            try:
+                await self._connect()
+                connected_at = time.monotonic()
+                await self._serve()
+                logging.warning(f"No Meross connection for {RELOGIN_AFTER} s, logging in again.")
+            except LoginRejectedError as e:
+                # Not retried: repeated bad logins could lock the account.
+                logging.error(f"Meross login rejected, not retrying: {e}")
+                notify_error("Meross login rejected",
+                             "Check the Meross credentials and restart the app. It will not retry by itself.")
+                self._outage_since = None  # replaced by the message above
+                break
+            except Exception as e:
+                logging.error(f"Meross session failed: {type(e).__name__}: {e}")
+                self._mark_lost()
+            finally:
+                await self._close_session()
+            if connected_at is not None and time.monotonic() - connected_at >= STABLE_SESSION:
+                delay = LOGIN_RETRY_MIN
+            logging.info(f"Next Meross login in {delay} s.")
+            await self._sleep(delay)
+            delay = min(delay * 2, LOGIN_RETRY_MAX)
+        while True:
+            await self._sleep(1)
+
+    async def _connect(self) -> None:
+        if not EMAIL:
+            raise LoginRejectedError("Meross email not set.")
+        if not PASSWORD:
+            raise LoginRejectedError("Meross password not set.")
+        logging.info("Connecting to Meross.")
+        self._dropped = False
+        self._discovery_failing_since = None
+        self._tick()
+        async with asyncio.timeout(LOGIN_TIMEOUT):
+            try:
+                creds = await MerossHttpClient.async_login(api_base_url=API_BASE_URL, email=EMAIL, password=PASSWORD)
+            except BadLoginException as e:
+                raise LoginRejectedError(f"{type(e).__name__}: {e}") from e
+            except HttpApiError as e:
+                if e.error_code in REJECTED_LOGIN_CODES:
+                    raise LoginRejectedError(e.error_code.name) from e
+                raise
+            # Kept from here on, so that a failure below still logs out.
+            self._http_client = MerossHttpClient(cloud_credentials=creds)
+            self._http_client = await MerossHttpClient.async_from_cloud_creds(creds)
+        self._manager = MerossManager(http_client=self._http_client)
+        self._manager.register_push_notification_handler_coroutine(self._on_push)
+        await self._discover(DISCOVERY_TIMEOUT)
+        if self._dropped:
+            raise ConnectionError("The connection dropped during the device discovery.")
+        self._mark_connected()
+
+    async def _serve(self) -> None:
+        """Runs commands until the connection has been down for RELOGIN_AFTER."""
+        next_lookup = 0.0
+        while True:
+            self._tick()
+            if not self.connected:
+                if time.monotonic() - self._lost_at >= RELOGIN_AFTER:
+                    return
+                if await self._check_connection():
+                    self._mark_connected()
+                else:
+                    await self._sleep(RECONNECT_CHECK_PAUSE)
+                continue
+
+            plug = self._online_plug()
+            if plug is not None:
+                self._mark_plug_found()
+                next_lookup = 0.0
+            else:
+                self._drop_commands()
+                if time.monotonic() >= next_lookup:
+                    await self._look_for_plug()
+                    next_lookup = time.monotonic() + PLUG_LOOKUP_INTERVAL
+                    continue
+
+            try:
+                command = await asyncio.wait_for(self._commands.get(), timeout=1)
+            except TimeoutError:
+                continue
+            await self._run_command(*command)
+
+    async def _close_session(self) -> None:
+        manager, http_client = self._manager, self._http_client
+        self._manager = self._http_client = self._plug_uuid = None
+        self.connected = False
+        self._drop_commands()
         if manager:
-            manager.close()
-        if http_api_client:
-            await http_api_client.async_logout()
-        logging.info("Meross connection closed.")
-    except Exception as e:
-        logging.error(f"Error closing manager: {e}")
-        notify_error("Meross shutdown failed", "The app could not cleanly close the Meross connection.")
+            try:
+                manager.close()
+            except Exception as e:
+                logging.warning(f"Error closing the Meross manager: {type(e).__name__}: {e}")
+            # close() misses a client whose thread is reconnecting at that moment: it would connect
+            # and live on next to the new session. There is no public way to stop it. loop_stop()
+            # waits for the thread, hence not on the event loop.
+            for client in manager._mqtt_clients.values():
+                threading.Thread(target=client.loop_stop, daemon=True).start()
+        if http_client:
+            try:
+                async with asyncio.timeout(LOGOUT_TIMEOUT):
+                    await http_client.async_logout()
+                logging.info("Logged out of Meross.")
+            except Exception as e:
+                logging.warning(f"Meross logout failed: {type(e).__name__}: {e}")
+
+    # --- Connection ---
+
+    async def _discover(self, timeout: float) -> None:
+        self._tick()
+        async with asyncio.timeout(timeout):
+            await self._manager.async_device_discovery()
+        self._tick()
+
+    async def _check_connection(self) -> bool:
+        """Tells whether Meross can be reached, waiting a moment for the library to reconnect."""
+        self._tick()
+        devices = self._manager.find_devices()
+        try:
+            if not devices:
+                # The library opens the MQTT connection for the first online device, so without
+                # one the HTTP API is all there is to check.
+                await self._discover(CONNECTION_CHECK_TIMEOUT)
+                return True
+            async with asyncio.timeout(CONNECTION_CHECK_TIMEOUT):
+                await devices[0].async_update()
+        except (CommandTimeoutError, CommandError):
+            pass  # sent through the broker, only the device didn't answer properly
+        except TokenExpiredException:
+            raise
+        except Exception as e:
+            logging.info(f"No Meross connection: {type(e).__name__}: {e}")
+            return False
+        return True
+
+    async def _on_push(self, notification, devices, manager) -> None:
+        # The library reports a dropped MQTT connection as an UNKNOWN status of each device;
+        # devices never send that status themselves.
+        if (manager is self._manager and isinstance(notification, OnlinePushNotification)
+                and notification.status == OnlineStatus.UNKNOWN.value):
+            self._dropped = True
+            if self.connected:
+                self._mark_lost()
+
+    def _mark_connected(self) -> None:
+        logging.info("Connected to Meross.")
+        self.connected = True
+        self._notify_outage_if_due()
+        if self._outage_notified:
+            now = datetime.now(timezone.utc)
+            # The first message is lost when the outage is DNS or the internet, so this one has it all.
+            notify_business_event("Meross connection restored",
+                                  f"It was unavailable since {self._outage_since:%Y-%m-%d %H:%M:%S} UTC, "
+                                  f"for {timedelta(seconds=round((now - self._outage_since).total_seconds()))}.")
+        self._outage_since = None
+        self._outage_notified = False
+
+    def _mark_lost(self) -> None:
+        self.connected = False
+        self._lost_at = time.monotonic()
+        self._drop_commands()
+        if self._outage_since is None:
+            logging.warning("Meross is unavailable.")
+            self._outage_since = datetime.now(timezone.utc)
+        self._notify_outage_if_due()
+
+    def _notify_outage_if_due(self) -> None:
+        if (self._outage_since is not None and not self._outage_notified
+                and datetime.now(timezone.utc) - self._outage_since >= timedelta(seconds=OUTAGE_NOTIFY_AFTER)):
+            self._outage_notified = True
+            notify_error("Meross unavailable", "The app keeps trying to reconnect.")
+
+    # --- Plug ---
+
+    def _online_plug(self) -> BaseDevice | None:
+        plugs = {plug.uuid: plug for plug in self._manager.find_devices(device_type=PLUG_TYPE)}
+        if self._plug_uuid not in plugs:
+            online = [uuid for uuid, plug in plugs.items() if plug.online_status == OnlineStatus.ONLINE]
+            # Once chosen, a plug is kept for the session, so commands never move to another one.
+            self._plug_uuid = online[0] if len(online) == 1 else None
+        plug = plugs.get(self._plug_uuid)
+        return plug if plug is not None and plug.online_status == OnlineStatus.ONLINE else None
+
+    async def _look_for_plug(self) -> None:
+        try:
+            await self._discover(DISCOVERY_TIMEOUT)
+        except TokenExpiredException:
+            raise
+        except Exception as e:
+            logging.warning(f"Device discovery failed: {type(e).__name__}: {e}")
+            if self.connected and not await self._check_connection():
+                self._mark_lost()
+            self._discovery_failing_since = self._discovery_failing_since or time.monotonic()
+            if time.monotonic() - self._discovery_failing_since >= RELOGIN_AFTER:
+                raise ConnectionError("The device discovery keeps failing, logging in again.") from e
+            return
+        self._discovery_failing_since = None
+        if self.connected and self._online_plug() is None and not self._plug_missing:
+            self._plug_missing = True
+            logging.error(f"There isn't exactly one online {PLUG_TYPE} device.")
+            notify_error("Meross device unavailable",
+                         "The app needs exactly one supported online Meross device. It keeps looking for it.")
+
+    def _mark_plug_found(self) -> None:
+        if self._plug_missing:
+            self._plug_missing = False
+            logging.info(f"The {PLUG_TYPE} device is online.")
+            notify_business_event("Meross device available", "The supported Meross device is online.")
+
+    # --- Commands ---
+
+    async def _enqueue(self, operation: str, socket_no: int) -> bool:
+        if not self.connected or self._online_plug() is None:
+            return False
+        self._commands.put_nowait((operation, socket_no, time.monotonic() + COMMAND_MAX_AGE))
+        return True
+
+    def _drop_commands(self) -> None:
+        """Drops the queued commands and the running one, so that none runs after an outage."""
+        while not self._commands.empty():
+            operation, socket_no, _ = self._commands.get_nowait()
+            logging.warning(f"Dropped operation: {operation}, socket: {socket_no}.")
+        if self._operation is not None:
+            self._operation.cancel()
+
+    async def _run_command(self, operation: str, socket_no: int, deadline: float) -> None:
+        plug = self._online_plug() if self.connected else None
+        time_left = deadline - time.monotonic()
+        if plug is None or time_left <= 0:
+            logging.warning(f"Dropped operation: {operation}, socket: {socket_no}.")
+            return
+        logging.info(f"Handling operation: {operation}, socket: {socket_no}, device: {plug.type}")
+        self._operation = asyncio.create_task(devices_operation_async(plug, operation, socket_no))
+        try:
+            await asyncio.wait({self._operation}, timeout=time_left)
+            if not self._operation.done() or self._operation.cancelled():
+                logging.warning(f"Aborted operation: {operation}, socket: {socket_no}.")
+        finally:
+            self._operation.cancel()
+            self._operation = None
 
 
-async def run_meross_loop():
-    manager, http_api_client = await initialise_meross()
-    await run_main_meross_loop(manager)
-    await stop_meross(manager, http_api_client)
+worker = MerossWorker()
 
 
 @app.route('/', methods=['GET'])
@@ -227,10 +512,18 @@ def index():
 
 @app.route('/healthcheck', methods=['GET'])
 def healthcheck():
-    if meross_initialized:
+    """Readiness: is Meross connected now."""
+    if worker.connected:
         return jsonify({"status": "OK"}), 200
-    else:
-        return jsonify({"status": "Meross loop not initialised"}), 500
+    return jsonify({"status": "Not connected to Meross"}), 500
+
+
+@app.route('/livez', methods=['GET'])
+def livez():
+    """Liveness: fails only when a restart can help, so never because of a Meross outage."""
+    if worker.is_alive():
+        return jsonify({"status": "OK"}), 200
+    return jsonify({"status": "Worker loop stopped"}), 500
 
 
 @app.route('/sockets/<operation>', methods=['GET'])
@@ -249,23 +542,22 @@ def sockets_operation(operation, socket_no=0):
     except ValueError:
         return jsonify({"error": "Invalid socket number"}), 400
 
-    device_operations_queue.put((operation, socket_no))
+    if not worker.submit(operation, socket_no):
+        return jsonify({"error": "Meross or the device is unavailable"}), 503
     return jsonify({"status": "Operation queued"}), 202
 
 
-if __name__ == '__main__':
-    logging.info("Starting Meross initialization.")
+def main():
+    logging.info("Starting the app.")
+    discord_thread = threading.Thread(target=run_discord_sender, daemon=True)
+    discord_thread.start()
     notify_business_event("App started", "The MerossIOT REST app has started.")
     signal.signal(signal.SIGTERM, signal_handler)
     signal.signal(signal.SIGINT, signal_handler)
     loop = asyncio.new_event_loop()
-    meross_future = None
-    asyncio.set_event_loop(loop)
     try:
-        asyncio_thread = threading.Thread(target=run_asyncio_loop_forever, args=(loop,))
-        asyncio_thread.daemon = True
-        asyncio_thread.start()
-        meross_future = asyncio.run_coroutine_threadsafe(run_meross_loop(), loop)
+        threading.Thread(target=run_asyncio_loop_forever, args=(loop,), daemon=True).start()
+        worker.start(loop)
         serve(app, host='0.0.0.0', port=8080)
     except Exception as e:
         logging.error(f"Unexpected error {e}")
@@ -274,10 +566,16 @@ if __name__ == '__main__':
         logging.info("Shutting down app.")
         shutdown_requested.set()
         try:
-            # Let the Meross loop log out; stays under Swarm's 10 s stop grace period.
-            if meross_future:
-                meross_future.result(timeout=5)
+            worker.stop()
         except Exception as e:
-            logging.warning(f"Meross loop did not stop cleanly: {type(e).__name__}: {e}")
+            logging.warning(f"Meross worker did not stop cleanly: {type(e).__name__}: {e}")
         notify_business_event("App stopped", "The MerossIOT REST app is shutting down.")
-        loop.stop()
+        discord_queue.put(None)
+        discord_thread.join(timeout=DISCORD_FLUSH_TIMEOUT)
+        logging.shutdown()
+        # A normal exit would wait for a DNS lookup still running in asyncio's thread pool.
+        os._exit(0)
+
+
+if __name__ == '__main__':
+    main()

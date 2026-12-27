@@ -13,7 +13,16 @@ Starts a Meross Manager infinite loop that executes operations received from RES
   - `mss620` device supported.
   - `on`, `off`, `toggle` operations supported.
 - Credentials taken from Docker secrets, with environment variables as a fallback (`get-docker-secret` lib).
-- Optional Discord notifications for app lifecycle events and important errors.
+- Optional Discord notifications for app lifecycle events, outages of a minute or longer and important errors.
+- Recovers from Meross and network outages without a restart. Wrong credentials are not retried, since that could lock the account: fix them and restart the app.
+
+## Endpoints
+
+| Endpoint | Answers |
+| --- | --- |
+| `/sockets/<on\|off\|toggle>[/<0-2>]` | `202` when the command is queued (`0`, the default, means both sockets), `400` when it is invalid, `503` when Meross or the plug is unavailable. A command that can't run in time is dropped, never run after an outage. |
+| `/healthcheck` | Readiness: `200` while connected to Meross, otherwise `500`. An offline plug doesn't fail it. |
+| `/livez` | Liveness: `500` when the worker loop has stopped or hangs, otherwise `200`. A Meross outage never fails it, so restart the container on this one, not on `/healthcheck`. |
 
 ## Configuration
 

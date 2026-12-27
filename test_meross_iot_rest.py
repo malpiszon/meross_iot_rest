@@ -1,4 +1,7 @@
 
+import asyncio
+import threading
+import time
 import unittest
 from unittest.mock import patch, MagicMock
 import json
@@ -7,14 +10,21 @@ import tempfile
 import urllib.error
 from get_docker_secret import get_docker_secret
 import meross_iot_rest
-from meross_iot_rest import app
+from meross_iot.model.enums import OnlineStatus
+from meross_iot.model.exception import CommandTimeoutError
+from meross_iot.model.http.error_codes import ErrorCodes
+from meross_iot.model.http.exception import BadLoginException, HttpApiError, TokenExpiredException, WrongMFA
+from meross_iot.model.push.online import OnlinePushNotification
+from meross_iot_rest import app, MerossWorker
 
 class MerossIotRestTestCase(unittest.TestCase):
 
     def setUp(self):
         app.config['TESTING'] = True
         self.client = app.test_client()
-        meross_iot_rest.meross_initialized = True
+        worker_patch = patch('meross_iot_rest.worker')
+        self.worker = worker_patch.start()
+        self.addCleanup(worker_patch.stop)
 
     def tearDown(self):
         pass
@@ -30,28 +40,40 @@ class MerossIotRestTestCase(unittest.TestCase):
         self.assertIn(b'OK', response.data)
 
     def test_healthcheck_not_ok(self):
-        meross_iot_rest.meross_initialized = False
+        self.worker.connected = False
         response = self.client.get('/healthcheck')
         self.assertEqual(response.status_code, 500)
-        self.assertIn(b'Meross loop not initialised', response.data)
+        self.assertIn(b'Not connected to Meross', response.data)
 
     def test_sockets_operation_on(self):
-        with patch('meross_iot_rest.device_operations_queue') as mock_queue:
-            response = self.client.get('/sockets/on/1')
-            self.assertEqual(response.status_code, 202)
-            mock_queue.put.assert_called_with(('on', 1))
+        response = self.client.get('/sockets/on/1')
+        self.assertEqual(response.status_code, 202)
+        self.worker.submit.assert_called_once_with('on', 1)
 
     def test_sockets_operation_off(self):
-        with patch('meross_iot_rest.device_operations_queue') as mock_queue:
-            response = self.client.get('/sockets/off/2')
-            self.assertEqual(response.status_code, 202)
-            mock_queue.put.assert_called_with(('off', 2))
+        response = self.client.get('/sockets/off/2')
+        self.assertEqual(response.status_code, 202)
+        self.worker.submit.assert_called_once_with('off', 2)
 
     def test_sockets_operation_toggle(self):
-        with patch('meross_iot_rest.device_operations_queue') as mock_queue:
-            response = self.client.get('/sockets/toggle/0')
-            self.assertEqual(response.status_code, 202)
-            mock_queue.put.assert_called_with(('toggle', 0))
+        response = self.client.get('/sockets/toggle/0')
+        self.assertEqual(response.status_code, 202)
+        self.worker.submit.assert_called_once_with('toggle', 0)
+
+    def test_sockets_operation_unavailable(self):
+        self.worker.submit.return_value = False
+        response = self.client.get('/sockets/on/1')
+        self.assertEqual(response.status_code, 503)
+
+    def test_sockets_operation_invalid_while_unavailable(self):
+        self.worker.submit.return_value = False
+        self.assertEqual(self.client.get('/sockets/on/3').status_code, 400)
+
+    def test_livez(self):
+        self.worker.is_alive.return_value = True
+        self.assertEqual(self.client.get('/livez').status_code, 200)
+        self.worker.is_alive.return_value = False
+        self.assertEqual(self.client.get('/livez').status_code, 500)
 
     def test_sockets_operation_invalid_operation(self):
         response = self.client.get('/sockets/invalid_op/1')
@@ -71,7 +93,7 @@ class MerossIotRestTestCase(unittest.TestCase):
     @patch('meross_iot_rest.urllib.request.urlopen')
     def test_discord_notification_skipped_without_webhook(self, mock_urlopen):
         with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', None):
-            meross_iot_rest.notify_business_event("App started", "The app has started.")
+            meross_iot_rest.send_discord_notification("App started", "The app has started.", 0)
 
         mock_urlopen.assert_not_called()
 
@@ -83,7 +105,8 @@ class MerossIotRestTestCase(unittest.TestCase):
 
         with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
                 patch('meross_iot_rest.APP_NAME', 'Meross Test App'):
-            meross_iot_rest.notify_error("Meross initialization failed")
+            meross_iot_rest.send_discord_notification(
+                "Meross initialization failed", "An error occurred. Check the application logs.", 0)
 
         request = mock_urlopen.call_args.args[0]
         payload = json.loads(request.data.decode("utf-8"))
@@ -98,7 +121,8 @@ class MerossIotRestTestCase(unittest.TestCase):
 
         with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
                 self.assertLogs(level='WARNING') as logs:
-            meross_iot_rest.notify_error("Meross initialization failed")
+            meross_iot_rest.send_discord_notification(
+                "Meross initialization failed", "An error occurred. Check the application logs.", 0)
 
         self.assertIn(
             "Discord notification could not be sent: URLError: <urlopen error connection refused>",
@@ -117,12 +141,25 @@ class MerossIotRestTestCase(unittest.TestCase):
 
         with patch('meross_iot_rest.DISCORD_WEBHOOK_URL', 'https://discord.example/webhook'), \
                 self.assertLogs(level='WARNING') as logs:
-            meross_iot_rest.notify_error("Meross initialization failed")
+            meross_iot_rest.send_discord_notification(
+                "Meross initialization failed", "An error occurred. Check the application logs.", 0)
 
         self.assertIn(
             'Discord notification failed with status 400: {"message":"invalid webhook"}',
             logs.output[0],
         )
+
+
+class DiscordSenderTestCase(unittest.TestCase):
+
+    def test_sends_in_order_and_survives_an_error(self):
+        with patch('meross_iot_rest.send_discord_notification', side_effect=[ValueError("bad url"), None]) as send:
+            meross_iot_rest.notify_error("first")
+            meross_iot_rest.notify_business_event("second", "message")
+            meross_iot_rest.discord_queue.put(None)
+            meross_iot_rest.run_discord_sender()
+
+        self.assertEqual([call.args[0] for call in send.call_args_list], ["first", "second"])
 
 
 class CredentialSourceTestCase(unittest.TestCase):
@@ -183,6 +220,370 @@ class SignalHandlerTestCase(unittest.TestCase):
             meross_iot_rest.signal_handler(15, None)
 
         mock_notify.assert_not_called()
+
+
+class FakePlug:
+    type = 'mss620'
+    uuid = 'example-plug'
+
+    def __init__(self, manager, cloud):
+        self.manager = manager
+        self.cloud = cloud
+        self.online_status = OnlineStatus.ONLINE
+
+    async def async_update(self):
+        await self.manager.mqtt_up.wait()  # like the library: no timeout of its own
+        if not self.cloud.plug_online:
+            raise CommandTimeoutError("no answer", self.uuid, 10)
+        self.online_status = OnlineStatus.ONLINE
+
+    async def async_turn_on(self, channel):
+        await self.cloud.command_gate.wait()
+        self.cloud.commands.append(('on', channel))
+
+
+class FakeManager:
+    """Behaves like MerossManager: an offline plug that was never online is not registered."""
+
+    def __init__(self, http_client):
+        self.cloud = http_client.cloud
+        self.cloud.managers.append(self)
+        self.mqtt_up = asyncio.Event()
+        self.mqtt_up.set()
+        self.devices = []
+        self.handler = None
+        self.closed = False
+        self._mqtt_clients = {}
+
+    def register_push_notification_handler_coroutine(self, handler):
+        self.handler = handler
+
+    def find_devices(self, device_type=None):
+        return list(self.devices)
+
+    async def async_device_discovery(self):
+        self.cloud.discoveries += 1
+        if self.cloud.discovery_error:
+            raise self.cloud.discovery_error
+        if self.cloud.plug_online:
+            if not self.devices:
+                self.devices.append(FakePlug(self, self.cloud))
+            self.devices[0].online_status = OnlineStatus.ONLINE
+        elif self.devices:
+            self.devices[0].online_status = OnlineStatus.OFFLINE
+
+    async def drop(self):
+        self.mqtt_up.clear()
+        for device in self.devices:
+            device.online_status = OnlineStatus.UNKNOWN
+            await self.handler(OnlinePushNotification(device.uuid, {'online': {'status': -1}}), [device], self)
+
+    def close(self):
+        self.closed = True
+
+
+class FakeCloud:
+    """Stands in for MerossHttpClient, and holds the state the tests change."""
+
+    def __init__(self):
+        self.login_error = None
+        self.log_error = None
+        self.discovery_error = None
+        self.plug_online = True
+        self.logins = 0
+        self.logouts = 0
+        self.discoveries = 0
+        self.managers = []
+        self.commands = []
+        self.command_gate = asyncio.Event()
+        self.command_gate.set()
+
+    async def async_login(self, **kwargs):
+        self.logins += 1
+        if self.login_error:
+            raise self.login_error
+        return 'creds'
+
+    async def async_from_cloud_creds(self, creds):
+        if self.log_error:
+            raise self.log_error
+        return self(creds)
+
+    def __call__(self, cloud_credentials):
+        async def logout():
+            self.logouts += 1
+        return MagicMock(cloud=self, async_logout=logout)
+
+
+class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
+
+    async def asyncSetUp(self):
+        self.cloud = FakeCloud()
+        self.notify_error = MagicMock()
+        self.notify_ok = MagicMock()
+        self.configure(
+            MerossHttpClient=self.cloud, MerossManager=FakeManager,
+            EMAIL='user@example.com', PASSWORD='example',
+            notify_error=self.notify_error, notify_business_event=self.notify_ok,
+            LOGIN_RETRY_MIN=0.01, LOGIN_RETRY_MAX=0.02, RECONNECT_CHECK_PAUSE=0.01,
+            OUTAGE_NOTIFY_AFTER=0, CONNECTION_CHECK_TIMEOUT=0.05, PLUG_LOOKUP_INTERVAL=0.01,
+        )
+        self.worker = MerossWorker()
+
+    def configure(self, **values):
+        patcher = patch.multiple(meross_iot_rest, **values)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def start(self):
+        self.worker._loop = asyncio.get_running_loop()
+        self.worker._tick()
+        self.worker._task = await self.worker._start()
+        self.addAsyncCleanup(self.worker._stop)
+
+    async def until(self, condition, timeout=5):
+        async with asyncio.timeout(timeout):
+            while not condition():
+                await asyncio.sleep(0.005)
+
+    async def start_connected(self):
+        await self.start()
+        await self.until(lambda: self.worker.connected)
+
+    def submit(self, operation='on', socket_no=1):
+        # As a request thread does it.
+        return asyncio.to_thread(self.worker.submit, operation, socket_no)
+
+    def error_titles(self):
+        return [call.args[0] for call in self.notify_error.call_args_list]
+
+    async def test_connects_once_the_network_is_back(self):
+        self.cloud.login_error = OSError("DNS timeout")
+        await self.start()
+        await self.until(lambda: self.cloud.logins >= 3)
+        self.assertFalse(self.worker.connected)
+        self.assertTrue(self.worker.is_alive())
+        self.assertFalse(await self.submit())
+
+        self.cloud.login_error = None
+        await self.until(lambda: self.worker.connected)
+        self.assertEqual(self.error_titles(), ["Meross unavailable"])
+        self.notify_ok.assert_called_once()
+        self.assertTrue(await self.submit())
+        await self.until(lambda: self.cloud.commands)
+
+    async def test_login_retry_delay_doubles_up_to_the_limit(self):
+        self.configure(LOGIN_RETRY_MIN=2, LOGIN_RETRY_MAX=30)
+        self.cloud.login_error = OSError("DNS timeout")
+        delays = []
+
+        async def sleep(seconds):
+            delays.append(seconds)
+            if len(delays) == 6:
+                raise asyncio.CancelledError
+
+        with patch.object(self.worker, '_sleep', sleep), self.assertRaises(asyncio.CancelledError):
+            await self.worker.run()
+        self.assertEqual(delays, [2, 4, 8, 16, 30, 30])
+
+    async def test_rejected_login_is_not_retried(self):
+        for error in (BadLoginException("wrong"), WrongMFA(), HttpApiError(ErrorCodes.CODE_INVALID_EMAIL)):
+            with self.subTest(error=error):
+                self.cloud.login_error = error
+                self.cloud.logins = 0
+                self.notify_error.reset_mock()
+                self.worker = MerossWorker()
+                await self.start()
+                await asyncio.sleep(0.1)
+                self.assertEqual(self.cloud.logins, 1)
+                self.assertTrue(self.worker.is_alive())
+                self.assertFalse(self.worker.connected)
+                self.assertEqual(self.error_titles(), ["Meross login rejected"])
+
+    async def test_login_rejected_during_an_outage_sends_no_outage_message(self):
+        self.configure(OUTAGE_NOTIFY_AFTER=0.1)
+        self.cloud.login_error = OSError("DNS timeout")
+        await self.start()
+        await self.until(lambda: self.cloud.logins >= 1)
+        self.cloud.login_error = BadLoginException("wrong")
+        await self.until(lambda: self.notify_error.called)
+        await asyncio.sleep(0.15)
+        self.worker._tick()
+        self.assertEqual(self.error_titles(), ["Meross login rejected"])
+
+    async def test_missing_credentials_are_not_retried(self):
+        self.configure(PASSWORD=None)
+        await self.start()
+        await asyncio.sleep(0.1)
+        self.assertEqual(self.cloud.logins, 0)
+        self.assertTrue(self.worker.is_alive())
+        self.notify_error.assert_called_once()
+
+    async def test_other_api_error_is_retried(self):
+        self.cloud.login_error = HttpApiError(ErrorCodes.SYSTEM_ERROR)
+        await self.start()
+        await self.until(lambda: self.cloud.logins >= 2)
+
+    async def test_failure_after_login_logs_out(self):
+        self.cloud.log_error = OSError("reset")
+        await self.start()
+        await self.until(lambda: self.cloud.logins >= 2)
+        self.assertGreaterEqual(self.cloud.logouts, 1)
+
+    async def test_failed_discovery_closes_the_manager_and_logs_out(self):
+        self.cloud.discovery_error = OSError("reset")
+        await self.start()
+        await self.until(lambda: self.cloud.logins >= 2)
+        self.assertTrue(self.cloud.managers[0].closed)
+        self.assertGreaterEqual(self.cloud.logouts, 1)
+
+    async def test_short_drop_keeps_the_session(self):
+        await self.start_connected()
+        manager = self.cloud.managers[0]
+        await manager.drop()
+        self.assertFalse(self.worker.connected)
+        self.assertFalse(await self.submit())
+        await asyncio.sleep(0.1)
+        self.assertFalse(self.worker.connected)
+
+        manager.mqtt_up.set()
+        await self.until(lambda: self.worker.connected)
+        self.assertEqual(self.cloud.logins, 1)
+        self.assertEqual(self.error_titles(), ["Meross unavailable"])
+        self.notify_ok.assert_called_once()
+
+    async def test_short_outage_is_silent_with_a_notification_threshold(self):
+        self.configure(OUTAGE_NOTIFY_AFTER=60)
+        await self.start_connected()
+        await self.cloud.managers[0].drop()
+        self.cloud.managers[0].mqtt_up.set()
+        await self.until(lambda: self.worker.connected)
+        self.notify_error.assert_not_called()
+        self.notify_ok.assert_not_called()
+
+    async def test_long_outage_is_notified_after_the_threshold(self):
+        self.configure(OUTAGE_NOTIFY_AFTER=0.1)
+        await self.start_connected()
+        await self.cloud.managers[0].drop()
+        self.notify_error.assert_not_called()
+        await self.until(lambda: self.notify_error.called)
+        self.cloud.managers[0].mqtt_up.set()
+        await self.until(lambda: self.notify_ok.called)
+
+    async def test_long_drop_leads_to_a_new_login(self):
+        self.configure(RELOGIN_AFTER=0.1)
+        await self.start_connected()
+        await self.cloud.managers[0].drop()
+        await self.until(lambda: self.worker.connected)
+        self.assertEqual(self.cloud.logins, 2)
+        self.assertTrue(self.cloud.managers[0].closed)
+        self.assertEqual(self.cloud.logouts, 1)
+        self.assertEqual(self.error_titles(), ["Meross unavailable"])
+        self.notify_ok.assert_called_once()
+
+    async def test_plug_offline_at_start_is_used_once_online(self):
+        self.cloud.plug_online = False
+        await self.start_connected()
+        await self.until(lambda: self.notify_error.called)
+        self.assertFalse(await self.submit())
+        self.assertTrue(self.worker.connected)
+
+        self.cloud.plug_online = True
+        await self.until(lambda: self.notify_ok.called)
+        self.assertTrue(await self.submit())
+        await self.until(lambda: self.cloud.commands)
+        self.assertEqual(self.cloud.logins, 1)
+        self.assertEqual(self.error_titles(), ["Meross device unavailable"])
+
+    async def test_lost_connection_is_noticed_without_any_device(self):
+        self.cloud.plug_online = False
+        await self.start_connected()
+        self.cloud.discovery_error = OSError("DNS timeout")
+        await self.until(lambda: not self.worker.connected)
+        self.cloud.discovery_error = None
+        await self.until(lambda: self.worker.connected)
+
+    async def test_expired_token_leads_to_a_new_login(self):
+        self.cloud.plug_online = False
+        await self.start_connected()
+        self.cloud.discovery_error = TokenExpiredException("expired")
+        await self.until(lambda: self.cloud.logins >= 2)
+
+    async def test_failing_discovery_with_mqtt_up_leads_to_a_new_login(self):
+        self.configure(RELOGIN_AFTER=0.1)
+        await self.start_connected()
+        self.cloud.plug_online = False
+        self.cloud.managers[0].devices[0].online_status = OnlineStatus.OFFLINE
+        self.cloud.discovery_error = OSError("HTTP API down")
+        await self.until(lambda: self.cloud.logins >= 2)
+
+    async def test_commands_from_before_a_drop_never_run(self):
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        self.assertTrue(await self.submit(socket_no=1))
+        self.assertTrue(await self.submit(socket_no=2))
+        await self.until(lambda: self.worker._operation is not None)
+
+        manager = self.cloud.managers[0]
+        await manager.drop()
+        self.cloud.command_gate.set()
+        manager.mqtt_up.set()
+        await self.until(lambda: self.worker.connected)
+        self.assertTrue(await self.submit(socket_no=0))
+        await self.until(lambda: self.cloud.commands)
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.cloud.commands, [('on', 0)])
+
+    async def test_late_command_is_dropped(self):
+        self.configure(COMMAND_MAX_AGE=0.05)
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        self.assertTrue(await self.submit(socket_no=1))
+        self.assertTrue(await self.submit(socket_no=2))
+        await asyncio.sleep(0.2)
+        self.cloud.command_gate.set()
+        await asyncio.sleep(0.05)
+        self.assertEqual(self.cloud.commands, [])
+
+    async def test_not_alive_when_the_loop_hangs_or_stops(self):
+        await self.start_connected()
+        self.assertTrue(self.worker.is_alive())
+        with patch('meross_iot_rest.LIVENESS_TIMEOUT', 0):
+            self.assertFalse(self.worker.is_alive())
+        await self.worker._stop()
+        self.assertFalse(self.worker.is_alive())
+
+    async def test_stop_interrupts_a_retry_delay(self):
+        self.configure(LOGIN_RETRY_MIN=30)
+        self.cloud.login_error = OSError("DNS timeout")
+        await self.start()
+        await self.until(lambda: self.cloud.logins == 1)
+        async with asyncio.timeout(1):
+            await self.worker._stop()
+
+    async def test_stop_logs_out(self):
+        await self.start_connected()
+        await self.worker._stop()
+        self.assertTrue(self.cloud.managers[0].closed)
+        self.assertEqual(self.cloud.logouts, 1)
+
+
+class WorkerThreadsTestCase(unittest.TestCase):
+
+    def test_start_and_stop_from_another_thread(self):
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=meross_iot_rest.run_asyncio_loop_forever, args=(loop,), daemon=True).start()
+        self.addCleanup(loop.call_soon_threadsafe, loop.stop)
+        worker = MerossWorker()
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(worker.submit('on', 1))
+        with patch('meross_iot_rest.EMAIL', None), patch('meross_iot_rest.notify_error'):
+            worker.start(loop)
+            self.assertTrue(worker.is_alive())
+            started = time.monotonic()
+            worker.stop()
+        self.assertLess(time.monotonic() - started, 1)
+        self.assertFalse(worker.is_alive())
 
 
 if __name__ == '__main__':

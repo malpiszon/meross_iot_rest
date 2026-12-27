@@ -736,6 +736,25 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
         await self.worker._discover(1)
         self.assertGreaterEqual(tick_at_enrollment, listed_at)
 
+    async def test_logs_only_online_plugs_that_were_not_enrolled(self):
+        def plug(name, online_status):
+            device = MagicMock(device_type=FakePlug.type, uuid=name, online_status=online_status)
+            device.dev_name = name
+            return device
+
+        plugs = [plug('example-enrolled', OnlineStatus.ONLINE), plug('example-silent', OnlineStatus.ONLINE),
+                 plug('example-offline', OnlineStatus.OFFLINE)]
+        other = MagicMock(device_type='mss310', uuid='example-other', online_status=OnlineStatus.ONLINE)
+        self.worker._http_client = MagicMock(async_list_devices=AsyncMock(return_value=[*plugs, other]))
+        self.worker._manager = MagicMock(async_device_discovery=AsyncMock())
+        self.worker._manager.find_devices.return_value = plugs[:1]
+
+        with self.assertLogs(level='WARNING') as logs:
+            await self.worker._discover(1)
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('example-silent', logs.output[0])
+
     async def test_stop_interrupts_a_retry_delay(self):
         self.configure(LOGIN_RETRY_MIN=30)
         self.cloud.login_error = OSError("DNS timeout")

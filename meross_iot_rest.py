@@ -97,8 +97,8 @@ root_logger.setLevel(logging.INFO)
 def is_not_enrollment_failure(record: logging.LogRecord) -> bool:
     """Drops the library's warning about devices it can't enroll, which it logs on every connect.
 
-    Its own discovery covers the whole account, including devices this app doesn't use. A missing
-    plug is logged by the app itself.
+    Its own discovery covers the whole account, including devices this app doesn't use. The app
+    itself logs a missing plug, and one that is online but can't be enrolled.
     """
     return "Failed to enroll device" not in str(record.msg)
 
@@ -421,12 +421,17 @@ class MerossWorker:
             # The library enrolls new devices one by one and waits 10 s for each that doesn't answer,
             # so other devices could use up the whole timeout.
             devices = await self._http_client.async_list_devices()
+            plugs = [device for device in devices if device.device_type == PLUG_TYPE]
             # The library's first MQTT connect blocks the event loop, so no timeout can interrupt it:
             # leave it the whole LIVENESS_TIMEOUT.
             self._tick()
-            await self._manager.async_device_discovery(
-                cached_http_device_list=[device for device in devices if device.device_type == PLUG_TYPE])
+            await self._manager.async_device_discovery(cached_http_device_list=plugs)
         self._tick()
+        enrolled = {plug.uuid for plug in self._manager.find_devices(device_type=PLUG_TYPE)}
+        for plug in plugs:
+            if plug.online_status == OnlineStatus.ONLINE and plug.uuid not in enrolled:
+                logging.warning(f"The {PLUG_TYPE} device {plug.dev_name} ({plug.uuid}) is online, "
+                                "but it couldn't be enrolled: it didn't answer the library's query.")
 
     async def _check_connection(self) -> bool:
         """Tells whether Meross can be reached, waiting a moment for the library to reconnect."""

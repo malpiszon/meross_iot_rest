@@ -29,7 +29,7 @@ A request to `/sockets` that accepts `text/html`, as browsers do, waits up to ab
 
 | Status | Meaning |
 | --- | --- |
-| `200` | Done; the answer has the socket's new state. |
+| `200` | Done; the answer has the state of each switched socket, read from the plug afterwards, e.g. `{"sockets": {"1": "on", "2": "on"}, "status": "done"}`. It is `unknown` when it couldn't be read. |
 | `502` | The plug answered with an error. |
 | `503` | Not sent to the plug, safe to repeat. |
 | `504` | Sent, but not confirmed. The plug may have switched, so check it before repeating a `toggle`. |

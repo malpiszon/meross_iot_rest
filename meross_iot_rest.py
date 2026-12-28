@@ -78,7 +78,7 @@ PLUG_LOOKUP_RETRY_MIN = 15
 OUTAGE_NOTIFY_AFTER = 60
 # A command not finished this long after its request is dropped.
 COMMAND_MAX_AGE = 15
-# After a message about a lost command, further ones are only logged for this long or until a command succeeds.
+# After a message about a lost command, further ones go only to the app's log for this long or until a command succeeds.
 LOST_COMMAND_NOTIFY_INTERVAL = 12 * 3600
 # Requests waiting for a command's result at the same time. Each holds one of Waitress' 4 threads,
 # which the health endpoints need too.
@@ -723,8 +723,9 @@ class MerossWorker:
         if self._loss_notified_at is not None and now - self._loss_notified_at < LOST_COMMAND_NOTIFY_INTERVAL:
             return
         self._loss_notified_at = now
-        notify_error(title, f"{message}\nFurther lost commands are only logged for "
-                            f"{LOST_COMMAND_NOTIFY_INTERVAL / 3600:g} hours or until a command succeeds.")
+        notify_error(title, f"{message}\nFurther lost commands won't be reported here for "
+                            f"{LOST_COMMAND_NOTIFY_INTERVAL / 3600:g} hours or until a command succeeds, "
+                            "only in the app's log.")
 
     async def _run_command(self, command: Command) -> None:
         plug = self._online_plug() if self.connected else None

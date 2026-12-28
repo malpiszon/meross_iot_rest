@@ -293,6 +293,7 @@ class MerossWorker:
         self._lost_at = 0.0
         self._outage_since = None
         self._outage_notified = False
+        self._throttling_notified = False
         self._discovery_failing_since = None
         self._plug_uuid = None
         self._plug_missing_since = None
@@ -364,6 +365,8 @@ class MerossWorker:
             except Exception as e:
                 logging.error(f"Meross session failed: {type(e).__name__}: {e}")
                 throttled = is_throttled(e)
+                if throttled:
+                    self._notify_throttled(e)  # first, so that it replaces the generic message
                 self._mark_lost()
             finally:
                 await self._close_session()
@@ -529,6 +532,7 @@ class MerossWorker:
                                   f"for {timedelta(seconds=round((now - self._outage_since).total_seconds()))}.")
         self._outage_since = None
         self._outage_notified = False
+        self._throttling_notified = False
 
     def _mark_lost(self) -> None:
         self.connected = False
@@ -544,6 +548,17 @@ class MerossWorker:
                 and datetime.now(timezone.utc) - self._outage_since >= timedelta(seconds=OUTAGE_NOTIFY_AFTER)):
             self._outage_notified = True
             notify_error("Meross unavailable", "The app keeps trying to reconnect.")
+
+    def _notify_throttled(self, error: Exception) -> None:
+        """Names the cause once per outage, without OUTAGE_NOTIFY_AFTER: the wait is much longer anyway."""
+        if self._throttling_notified:
+            return
+        self._throttling_notified = True
+        self._outage_notified = True  # no generic message after this one, but the recovery is announced
+        cause = "too many open sessions" if isinstance(error, TooManyTokensException) else error.error_code.name
+        notify_error("Meross is blocking logins",
+                     f"Cause: {cause}. The app tries again every {THROTTLED_RETRY / 60:g} minutes. "
+                     "Don't restart it: it would log in at once, which can prolong the block.")
 
     # --- Plug ---
 

@@ -621,6 +621,54 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
             await self.worker.run()
         self.assertEqual(delays, [1800, 1800, 1800, 1800, 2])
 
+    async def test_blocked_login_sends_one_message_per_outage(self):
+        self.configure(THROTTLED_RETRY=0.01, RELOGIN_AFTER=0.05)
+        self.cloud.login_error = TooManyTokensException("disabled")
+        await self.start()
+        await self.until(lambda: self.cloud.logins >= 3)
+        self.assertEqual(self.error_titles(), ["Meross is blocking logins"])
+        self.notify_ok.assert_not_called()
+
+        self.cloud.login_error = None
+        await self.until(lambda: self.worker.connected)
+        self.assertEqual([call.args[0] for call in self.notify_ok.call_args_list], ["Meross connection restored"])
+
+        # The next outage starts as a lost connection, so its generic message comes before the cause is known.
+        self.notify_error.reset_mock()
+        self.notify_ok.reset_mock()
+        self.cloud.login_error = TooManyTokensException("disabled")
+        logins = self.cloud.logins
+        await self.cloud.managers[-1].drop()
+        await self.until(lambda: self.cloud.logins >= logins + 3)
+        self.assertEqual(self.error_titles(), ["Meross unavailable", "Meross is blocking logins"])
+        self.cloud.login_error = None
+        await self.until(lambda: self.worker.connected)
+        self.notify_ok.assert_called_once()
+
+    async def test_blocked_login_message_names_the_cause(self):
+        for error, cause in ((TooManyTokensException("disabled"), "too many open sessions"),
+                             (HttpApiError(ErrorCodes.OPERATION_IS_LOCKED), "OPERATION_IS_LOCKED")):
+            with self.subTest(cause=cause):
+                self.notify_error.reset_mock()
+                MerossWorker()._notify_throttled(error)
+                message = self.notify_error.call_args.args[1]
+                self.assertIn(f"Cause: {cause}. The app tries again every 30 minutes.", message)
+
+    async def test_blocked_login_wait_stays_live_but_not_ready_and_can_be_stopped(self):
+        self.cloud.login_error = TooManyTokensException("disabled")
+        with patch('meross_iot_rest.worker', self.worker):
+            await self.start()
+            await self.until(lambda: self.cloud.logins == 1)
+            await asyncio.sleep(0.05)  # let it start waiting
+            waiting_since = self.worker._last_tick
+            await self.until(lambda: self.worker._last_tick > waiting_since)
+            client = app.test_client()
+            self.assertEqual(client.get('/livez').status_code, 200)
+            self.assertEqual(client.get('/healthcheck').status_code, 500)
+            self.assertEqual(self.cloud.logins, 1)
+            async with asyncio.timeout(1):
+                await self.worker._stop()
+
     async def test_throttled_discovery_keeps_the_session_and_reports_the_plug(self):
         self.configure(RELOGIN_AFTER=0.1)
         await self.start_connected()

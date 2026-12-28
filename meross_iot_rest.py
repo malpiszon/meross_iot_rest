@@ -101,10 +101,9 @@ root_logger.setLevel(logging.INFO)
 
 
 def is_not_enrollment_failure(record: logging.LogRecord) -> bool:
-    """Drops the library's warning about devices it can't enroll, which it logs on every connect.
+    """Drops the library's warning about devices it can't enroll, which it logs on every discovery.
 
-    Its own discovery covers the whole account, including devices this app doesn't use. The app
-    itself logs a missing plug, and one that is online but can't be enrolled.
+    The app itself logs a missing plug, and one that is online but can't be enrolled.
     """
     return "Failed to enroll device" not in str(record.msg)
 
@@ -403,7 +402,9 @@ class MerossWorker:
             # Kept from here on, so that a failure below still logs out.
             self._http_client = MerossHttpClient(cloud_credentials=creds)
             self._http_client = await MerossHttpClient.async_from_cloud_creds(creds)
-        self._manager = MerossManager(http_client=self._http_client)
+        # The library's own discovery on each connect would only cost HTTP calls and, at the start, log the
+        # plug as new. After a reconnect, _check_connection() and _look_for_plug() refresh the plug.
+        self._manager = MerossManager(http_client=self._http_client, auto_discovery_on_connection=False)
         self._manager.register_push_notification_handler_coroutine(self._on_push)
         await self._discover(DISCOVERY_TIMEOUT)
         if self._dropped:

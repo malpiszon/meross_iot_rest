@@ -18,6 +18,7 @@ import meross_iot_rest
 from meross_iot.manager import MerossManager
 from meross_iot.model.enums import OnlineStatus
 from meross_iot.model.exception import CommandTimeoutError
+from meross_iot.model.http.device import HttpDeviceInfo
 from meross_iot.model.http.error_codes import ErrorCodes
 from meross_iot.model.http.exception import (
     BadLoginException, HttpApiError, TokenExpiredException, TooManyTokensException, WrongMFA,
@@ -412,7 +413,7 @@ class FakePlug:
 class FakeManager:
     """Behaves like MerossManager: an offline plug that was never online is not registered."""
 
-    def __init__(self, http_client):
+    def __init__(self, http_client, auto_discovery_on_connection=True):
         self.cloud = http_client.cloud
         self.cloud.managers.append(self)
         self.mqtt_up = asyncio.Event()
@@ -492,7 +493,7 @@ class FakeCloud:
         return [MagicMock(device_type='mss310')] * self.silent_devices + [MagicMock(device_type=FakePlug.type)]
 
 
-class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
+class MerossWorkerBase(unittest.IsolatedAsyncioTestCase):
 
     async def asyncSetUp(self):
         self.cloud = FakeCloud()
@@ -533,6 +534,9 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
 
     def error_titles(self):
         return [call.args[0] for call in self.notify_error.call_args_list]
+
+
+class MerossWorkerTestCase(MerossWorkerBase):
 
     async def test_connects_once_the_network_is_back(self):
         self.cloud.login_error = OSError("DNS timeout")
@@ -946,6 +950,110 @@ class MerossWorkerTestCase(unittest.IsolatedAsyncioTestCase):
         await self.worker._stop()
         self.assertTrue(self.cloud.managers[0].closed)
         self.assertEqual(self.cloud.logouts, 1)
+
+
+class FakeMqttClient:
+    """Stands in for the paho client under the library's real manager, with one plug behind it."""
+
+    def __init__(self, **kwargs):
+        self.connected = False
+        self.socket_on = False
+
+    def user_data_set(self, userdata):
+        self.userdata = userdata
+
+    def username_pw_set(self, **kwargs):
+        pass
+
+    def tls_set_context(self, context):
+        pass
+
+    def connect(self, **kwargs):
+        pass
+
+    def is_connected(self):
+        return self.connected
+
+    def loop_start(self):
+        if not self.connected:
+            self.go_up()
+
+    def loop_stop(self):
+        pass
+
+    def disconnect(self):
+        self.connected = False
+
+    def go_up(self):
+        self.connected = True
+        self.on_connect(self, self.userdata, 0, None)
+
+    def go_down(self):
+        self.connected = False
+        self.on_disconnect(self, self.userdata, 1)
+
+    def subscribe(self, topics):
+        self.on_subscribe(self, self.userdata, 1, None)
+        return 0, 1
+
+    def publish(self, topic, payload):
+        message = json.loads(payload)
+        header = message['header']
+        answer = {}
+        if header['namespace'] == 'Appliance.System.Ability':
+            answer = {'ability': {name: {} for name in (
+                'Appliance.System.All', 'Appliance.System.Online', 'Appliance.Control.ToggleX')}}
+        elif header['namespace'] == 'Appliance.System.All':
+            answer = {'all': {'system': {'online': {'status': 1}},
+                              'digest': {'togglex': [{'channel': 1, 'onoff': int(self.socket_on)}]}}}
+        elif header['namespace'] == 'Appliance.Control.ToggleX':
+            self.socket_on = message['payload']['togglex']['onoff'] == 1
+        ack = {'header': {**header, 'method': header['method'] + 'ACK'}, 'payload': answer}
+        self.on_message(self, self.userdata, MagicMock(topic=header['from'], payload=json.dumps(ack).encode()))
+
+
+class LibraryManagerTestCase(MerossWorkerBase):
+    """Runs the worker with the library's real manager."""
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        plug = HttpDeviceInfo(
+            uuid='example-plug', online_status=1, dev_name='example', device_type='mss620', channels=[{}, {}, {}],
+            fmware_version='1', hdware_version='1', domain='mqtt.example', reserved_domain='mqtt.example', bind_time=0)
+        self.list_devices = AsyncMock(return_value=[plug])
+        http_client = MagicMock(async_list_devices=self.list_devices, async_logout=AsyncMock())
+        self.cloud.async_from_cloud_creds = AsyncMock(return_value=http_client)
+        self.configure(MerossManager=MerossManager)
+        for target, replacement in (('mqtt.Client', FakeMqttClient),
+                                    ('verify_message_signature', lambda header, key: True)):
+            patcher = patch(f'meross_iot.manager.{target}', replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    async def test_start_lists_the_devices_once(self):
+        with self.assertNoLogs('meross_iot.manager', level='WARNING'):
+            await self.start_connected()
+            await asyncio.sleep(0.05)  # time for a discovery by the library
+        self.assertEqual(self.list_devices.await_count, 1)
+
+    async def test_refreshes_the_plug_after_a_reconnect(self):
+        await self.start_connected()
+        plug = self.worker._online_plug()
+        client, = self.worker._manager._mqtt_clients.values()
+
+        client.go_down()
+        await self.until(lambda: not self.worker.connected)
+        self.assertEqual(plug.online_status, OnlineStatus.UNKNOWN)
+        self.assertFalse(await self.submit())
+        client.socket_on = True  # switched by hand in the meantime
+        client.go_up()
+        await self.until(lambda: self.worker.connected)
+
+        self.assertIs(self.worker._online_plug(), plug)
+        self.assertTrue(plug.is_on(channel=1))
+        self.assertTrue(await self.submit('off'))
+        await self.until(lambda: not client.socket_on)
+        self.assertEqual(self.list_devices.await_count, 1)
 
 
 class WorkerThreadsTestCase(unittest.TestCase):

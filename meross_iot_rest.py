@@ -78,6 +78,9 @@ PLUG_LOOKUP_RETRY_MIN = 15
 OUTAGE_NOTIFY_AFTER = 60
 # A command not finished this long after its request is dropped.
 COMMAND_MAX_AGE = 15
+# After a message about a lost command, further ones go only to the app's log for this long, or until a command
+# succeeds or the app reports that the Meross connection is restored.
+LOST_COMMAND_NOTIFY_INTERVAL = 12 * 3600
 # Requests waiting for a command's result at the same time. Each holds one of Waitress' 4 threads,
 # which the health endpoints need too.
 MAX_WAITING_REQUESTS = 2
@@ -339,6 +342,8 @@ class MerossWorker:
         self._outage_since = None
         self._outage_notified = False
         self._throttling_notified = False
+        self._outage_losses = 0  # commands lost since _outage_since
+        self._loss_notified_at = None  # None again after a success or an announced outage
         self._discovery_failing_since = None
         self._plug_uuid = None
         self._plug_missing_since = None
@@ -362,12 +367,16 @@ class MerossWorker:
         """Queues a command; None when it can't be run now."""
         if self._loop is None:
             return None
-        future = asyncio.run_coroutine_threadsafe(self._enqueue(operation, socket_no), self._loop)
+        # Either the loop claims the command or the timeout cancels the claim, never both. Cancelling
+        # `future` can't tell: that can succeed when the command is queued already.
+        claim = concurrent.futures.Future()
+        future = asyncio.run_coroutine_threadsafe(self._claim_and_enqueue(claim, operation, socket_no), self._loop)
         try:
             return future.result(timeout=SUBMIT_TIMEOUT)
         except TimeoutError:
-            future.cancel()
-            return None
+            if claim.cancel():
+                return None  # reported once the loop runs again
+            return future.result()
 
     def abort_commands(self) -> None:
         """Ends all commands, and so the requests waiting for them. Doesn't block."""
@@ -579,20 +588,25 @@ class MerossWorker:
             now = datetime.now(timezone.utc)
             # The first message can be lost when a DNS or internet outage outlasts the retries,
             # so this one has it all.
-            notify_business_event("Meross connection restored",
-                                  f"It was unavailable since {self._outage_since:%Y-%m-%d %H:%M:%S} UTC, "
-                                  f"for {timedelta(seconds=round((now - self._outage_since).total_seconds()))}.")
+            message = (f"It was unavailable since {self._outage_since:%Y-%m-%d %H:%M:%S} UTC, "
+                       f"for {timedelta(seconds=round((now - self._outage_since).total_seconds()))}.")
+            if self._outage_losses:
+                message += f" Commands lost in that time: {self._outage_losses}."
+            notify_business_event("Meross connection restored", message)
+            # The message about a lost command can be lost in the same way.
+            self._loss_notified_at = None
         self._outage_since = None
+        self._outage_losses = 0
         self._outage_notified = False
         self._throttling_notified = False
 
     def _mark_lost(self) -> None:
         self.connected = False
         self._lost_at = time.monotonic()
-        self._drop_commands()
         if self._outage_since is None:
             logging.warning("Meross is unavailable.")
             self._outage_since = datetime.now(timezone.utc)
+        self._drop_commands()  # after the above, so that they count as lost in this outage
         self._notify_outage_if_due()
 
     def _notify_outage_if_due(self) -> None:
@@ -671,8 +685,16 @@ class MerossWorker:
 
     # --- Commands ---
 
+    async def _claim_and_enqueue(self, claim: concurrent.futures.Future, operation: str,
+                                 socket_no: int) -> Command | None:
+        if not claim.set_running_or_notify_cancel():
+            self._report_lost(operation, socket_no, "the app was busy")
+            return None
+        return await self._enqueue(operation, socket_no)
+
     async def _enqueue(self, operation: str, socket_no: int) -> Command | None:
         if shutdown_requested.is_set() or not self.connected or self._online_plug() is None:
+            self._report_lost(operation, socket_no, self._loss_reason())
             return None
         command = Command(operation, socket_no)
         self._commands.put_nowait(command)
@@ -687,10 +709,35 @@ class MerossWorker:
         if self._operation is not None:
             self._operation.cancel()
 
-    @staticmethod
-    def _drop(command: Command) -> None:
-        logging.warning(f"Dropped operation: {command.operation}, socket: {command.socket_no}.")
+    def _drop(self, command: Command) -> None:
+        self._report_lost(command.operation, command.socket_no, self._loss_reason())
         command.finish(Outcome.NOT_SENT)
+
+    def _loss_reason(self) -> str:
+        if shutdown_requested.is_set():
+            return "the app is shutting down"
+        if not self.connected:
+            return "the app isn't connected to Meross"
+        if self._online_plug() is None:
+            return "the plug is unavailable"
+        return f"not finished within {COMMAND_MAX_AGE} s"
+
+    def _report_lost(self, operation: str, socket_no: int, reason: str, sent: bool = False) -> None:
+        """Logs a command that was rejected, dropped or aborted, and sends a message unless one was sent lately."""
+        title = "Meross command not confirmed" if sent else "Meross command not run"
+        message = f"{operation}, socket {socket_no}: {reason}."
+        if sent:
+            message += " The plug may have switched."
+        logging.warning(f"{title}: {message}")
+        if self._outage_since is not None:
+            self._outage_losses += 1
+        now = time.monotonic()
+        if self._loss_notified_at is not None and now - self._loss_notified_at < LOST_COMMAND_NOTIFY_INTERVAL:
+            return
+        self._loss_notified_at = now
+        notify_error(title, f"{message}\nFurther lost commands won't be reported here for "
+                            f"{LOST_COMMAND_NOTIFY_INTERVAL / 3600:g} hours, or until a command succeeds or a "
+                            "restored connection is reported, only in the app's log.")
 
     async def _run_command(self, command: Command) -> None:
         plug = self._online_plug() if self.connected else None
@@ -703,10 +750,12 @@ class MerossWorker:
         self._operation = asyncio.create_task(devices_operation_async(plug, command))
         try:
             await asyncio.wait({self._operation}, timeout=time_left)
-            if not self._operation.done() or self._operation.cancelled():
-                logging.warning(f"Aborted {description}.")
         finally:
+            if not self._operation.done() or self._operation.cancelled():
+                self._report_lost(command.operation, command.socket_no, self._loss_reason(), command.sent)
             command.finish_unconfirmed()  # no effect when it has finished
+            if command.result.result().outcome is Outcome.DONE:
+                self._loss_notified_at = None
             self._operation.cancel()
             self._operation = None
 

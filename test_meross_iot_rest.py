@@ -618,7 +618,7 @@ class MerossWorkerTestCase(MerossWorkerBase):
 
         self.cloud.login_error = None
         await self.until(lambda: self.worker.connected)
-        self.assertEqual(self.error_titles(), ["Meross unavailable"])
+        self.assertEqual(self.error_titles(), ["Meross unavailable", "Meross command not run"])
         self.notify_ok.assert_called_once()
         self.assertTrue(await self.submit())
         await self.until(lambda: self.cloud.commands)
@@ -787,7 +787,7 @@ class MerossWorkerTestCase(MerossWorkerBase):
         manager.mqtt_up.set()
         await self.until(lambda: self.worker.connected)
         self.assertEqual(self.cloud.logins, 1)
-        self.assertEqual(self.error_titles(), ["Meross unavailable"])
+        self.assertEqual(self.error_titles(), ["Meross unavailable", "Meross command not run"])
         self.notify_ok.assert_called_once()
 
     async def test_drop_during_the_connection_check_is_not_a_connection(self):
@@ -838,6 +838,7 @@ class MerossWorkerTestCase(MerossWorkerBase):
         await self.start_connected()
         await self.until(lambda: self.notify_error.called)
         self.assertFalse(await self.submit())
+        self.assertEqual(self.error_titles(), ["Meross device unavailable", "Meross command not run"])
         self.assertTrue(self.worker.connected)
 
         self.cloud.plug_online = True
@@ -845,9 +846,8 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.assertTrue(await self.submit())
         await self.until(lambda: self.cloud.commands)
         self.assertEqual(self.cloud.logins, 1)
-        self.assertEqual(self.error_titles(), ["Meross device unavailable"])
 
-    async def test_short_plug_gap_is_silent(self):
+    async def test_short_plug_gap_only_reports_the_lost_command(self):
         self.configure(OUTAGE_NOTIFY_AFTER=60)
         await self.start_connected()
         self.cloud.plug_online = False
@@ -859,7 +859,7 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.cloud.plug_online = True
         await self.until(lambda: self.worker._plug_missing_since is None)
         self.assertTrue(await self.submit())
-        self.notify_error.assert_not_called()
+        self.assertEqual(self.error_titles(), ["Meross command not run"])
         self.notify_ok.assert_not_called()
 
     async def test_long_plug_gap_is_notified_after_the_threshold(self):
@@ -1031,6 +1031,169 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.assertEqual((await self.result(running)).outcome, Outcome.UNKNOWN)
         self.assertEqual((await self.result(queued)).outcome, Outcome.NOT_SENT)
         self.assertIsNone(await self.submit())
+
+    def assert_one_loss(self, title, text):
+        """Checks the only error message, without its closing note about further losses."""
+        self.assertEqual(self.error_titles(), [title])
+        self.assertEqual(self.notify_error.call_args.args[1].split("\n")[0], text)
+
+    async def test_rejected_command_is_reported(self):
+        self.configure(OUTAGE_NOTIFY_AFTER=60)
+        await self.start_connected()
+        manager = self.cloud.managers[0]
+
+        self.cloud.plug_online = False
+        manager.devices[0].online_status = OnlineStatus.OFFLINE
+        self.assertIsNone(await self.submit('toggle', 2))
+        self.assert_one_loss("Meross command not run", "toggle, socket 2: the plug is unavailable.")
+
+        self.notify_error.reset_mock()
+        self.worker._loss_notified_at = None
+        await manager.drop()
+        self.assertIsNone(await self.submit('off', 1))
+        self.assert_one_loss("Meross command not run", "off, socket 1: the app isn't connected to Meross.")
+
+    async def test_command_rejected_by_a_blocked_loop_is_reported(self):
+        self.configure(SUBMIT_TIMEOUT=0.01)
+        await self.start_connected()
+        submitted = asyncio.create_task(self.submit())
+        await asyncio.sleep(0)  # starts the thread
+        time.sleep(0.2)
+        self.assertIsNone(await submitted)
+        await self.until(lambda: self.notify_error.called)
+        self.assert_one_loss("Meross command not run", "on, socket 1: the app was busy.")
+        self.assertEqual(self.cloud.commands, [])
+
+    async def test_command_queued_as_the_timeout_expires_is_not_reported_lost(self):
+        self.configure(SUBMIT_TIMEOUT=0.05)
+        await self.start_connected()
+        enqueue = self.worker._enqueue
+
+        async def enqueue_and_block(*args):
+            command = await enqueue(*args)
+            time.sleep(0.3)  # the request thread times out before it can get the command
+            return command
+
+        with patch.object(self.worker, '_enqueue', enqueue_and_block):
+            command = await self.submit()
+        self.assertIsNotNone(command)
+        self.assertEqual((await self.result(command)).outcome, Outcome.DONE)
+        self.assertEqual(self.error_titles(), [])
+
+    async def test_command_dropped_from_the_queue_is_reported(self):
+        self.configure(OUTAGE_NOTIFY_AFTER=60)
+        await self.start_connected()
+        # Queued and dropped before the worker can take it.
+        await self.worker._enqueue('on', 1)
+        await self.cloud.managers[0].drop()
+        self.assert_one_loss("Meross command not run", "on, socket 1: the app isn't connected to Meross.")
+
+    async def test_command_aborted_while_running_is_reported(self):
+        self.configure(OUTAGE_NOTIFY_AFTER=60)
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        command = await self.submit()
+        await self.until(lambda: command.sent)
+        await self.cloud.managers[0].drop()
+        await self.until(lambda: self.notify_error.called)
+        self.assert_one_loss("Meross command not confirmed",
+                             "on, socket 1: the app isn't connected to Meross. The plug may have switched.")
+
+    async def test_command_that_takes_too_long_is_reported(self):
+        self.configure(COMMAND_MAX_AGE=0.05)
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        await self.submit()
+        await self.until(lambda: self.notify_error.called)
+        self.assert_one_loss("Meross command not confirmed",
+                             "on, socket 1: not finished within 0.05 s. The plug may have switched.")
+
+    async def test_repeated_losses_send_one_message_until_a_success_or_the_interval(self):
+        self.configure(OUTAGE_NOTIFY_AFTER=60)
+        await self.start_connected()
+        manager = self.cloud.managers[0]
+        await manager.drop()
+        with self.assertLogs(level='WARNING') as logs:
+            for operation in ('on', 'on', 'off'):
+                self.assertIsNone(await self.submit(operation))
+        self.assertEqual(sum("Meross command not run" in line for line in logs.output), 3)
+        self.assertEqual(self.error_titles(), ["Meross command not run"])
+
+        # A new short outage alone doesn't allow the next message, a success does.
+        manager.mqtt_up.set()
+        await self.until(lambda: self.worker.connected)
+        await manager.drop()
+        self.assertIsNone(await self.submit())
+        self.assertEqual(self.error_titles(), ["Meross command not run"])
+        manager.mqtt_up.set()
+        await self.until(lambda: self.worker.connected)
+        self.assertEqual((await self.result(await self.submit())).outcome, Outcome.DONE)
+        await self.until(lambda: self.worker._operation is None)
+        await manager.drop()
+        self.assertIsNone(await self.submit())
+        self.assertEqual(self.error_titles(), ["Meross command not run"] * 2)
+
+        self.worker._loss_notified_at -= meross_iot_rest.LOST_COMMAND_NOTIFY_INTERVAL
+        self.assertIsNone(await self.submit())
+        self.assertEqual(self.error_titles(), ["Meross command not run"] * 3)
+
+    async def test_loss_after_an_announced_outage_is_reported_again(self):
+        await self.start_connected()
+        manager = self.cloud.managers[0]
+        for _ in range(2):
+            await manager.drop()
+            self.assertIsNone(await self.submit())
+            self.assertIsNone(await self.submit())
+            manager.mqtt_up.set()
+            await self.until(lambda: self.worker.connected)
+        self.assertEqual(self.error_titles().count("Meross command not run"), 2)
+
+    async def test_command_lost_to_a_shutdown_is_not_blamed_on_an_outage(self):
+        self.addCleanup(meross_iot_rest.shutdown_requested.clear)
+        self.configure(LOST_COMMAND_NOTIFY_INTERVAL=0, worker=self.worker)
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        running = await self.submit(socket_no=1)
+        await self.submit(socket_no=2)
+        await self.until(lambda: running.sent)
+        with self.assertRaises(SystemExit):
+            meross_iot_rest.signal_handler(15, None)
+        await self.until(lambda: self.notify_error.call_count == 2)
+        await self.worker._stop()
+        self.assertEqual([call.args[1].split("\n")[0] for call in self.notify_error.call_args_list], [
+            "on, socket 2: the app is shutting down.",
+            "on, socket 1: the app is shutting down. The plug may have switched."])
+
+    async def test_running_command_is_reported_when_the_worker_is_stopped(self):
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        command = await self.submit()
+        await self.until(lambda: command.sent)
+        await self.worker._stop()
+        self.assertEqual(self.error_titles(), ["Meross command not confirmed"])
+
+    async def test_error_from_the_plug_is_reported_once(self):
+        await self.start_connected()
+        self.cloud.command_error = CommandError({})
+        await self.result(await self.submit())
+        await self.until(lambda: self.worker._operation is None)
+        self.assertEqual(self.error_titles(), ["Meross device operation failed"])
+
+    async def test_restored_message_counts_the_lost_commands(self):
+        await self.start_connected()
+        manager = self.cloud.managers[0]
+        await self.worker._enqueue('on', 1)
+        await manager.drop()
+        self.assertIsNone(await self.submit())
+        manager.mqtt_up.set()
+        await self.until(lambda: self.worker.connected)
+        self.assertIn("Commands lost in that time: 2.", self.notify_ok.call_args.args[1])
+
+        await manager.drop()
+        manager.mqtt_up.set()
+        await self.until(lambda: self.worker.connected)
+        self.assertEqual(self.notify_ok.call_count, 2)
+        self.assertNotIn("lost", self.notify_ok.call_args.args[1])
 
     async def test_not_alive_when_the_loop_hangs_or_stops(self):
         await self.start_connected()

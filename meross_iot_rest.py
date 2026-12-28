@@ -81,6 +81,10 @@ COMMAND_MAX_AGE = 15
 # After a message about a lost command, further ones go only to the app's log for this long, or until a command
 # succeeds or the app reports that the Meross connection is restored.
 LOST_COMMAND_NOTIFY_INTERVAL = 12 * 3600
+# Limit for reading the sockets' state after a command. Without an answer, the command still counts as done.
+STATE_READ_TIMEOUT = 3
+# The read ends this long before the command's deadline, or a confirmed command would be reported as lost.
+STATE_READ_MARGIN = 0.5
 # Requests waiting for a command's result at the same time. Each holds one of Waitress' 4 threads,
 # which the health endpoints need too.
 MAX_WAITING_REQUESTS = 2
@@ -262,25 +266,44 @@ class Outcome(Enum):
 
 class CommandResult(NamedTuple):
     outcome: Outcome
-    is_on: bool | None = None  # the socket's state, when done
+    # When done and the state was asked for: whether each switched socket is on, None if unknown.
+    states: dict[int, bool | None] = {}
 
 
 class Command:
     """A queued operation. Changed only on the asyncio loop's thread; other threads wait for `result`."""
 
-    def __init__(self, operation: str, socket_no: int):
+    def __init__(self, operation: str, socket_no: int, read_state: bool = False):
         self.operation = operation
         self.socket_no = socket_no
+        self.read_state = read_state  # only when a request waits for it, since the read delays the next commands
         self.deadline = time.monotonic() + COMMAND_MAX_AGE
         self.sent = False
         self.result: concurrent.futures.Future[CommandResult] = concurrent.futures.Future()
 
-    def finish(self, outcome: Outcome, is_on: bool | None = None) -> None:
+    def finish(self, outcome: Outcome, states: dict[int, bool | None] | None = None) -> None:
         if not self.result.done():
-            self.result.set_result(CommandResult(outcome, is_on))
+            self.result.set_result(CommandResult(outcome, states or {}))
 
     def finish_unconfirmed(self) -> None:
         self.finish(Outcome.UNKNOWN if self.sent else Outcome.NOT_SENT)
+
+
+async def read_states(device, command: Command) -> dict[int, bool | None]:
+    """Asks the plug for the state of the switched sockets: it confirms a command for both only as a whole."""
+    sockets = [command.socket_no] if command.socket_no else [1, 2]
+    time_left = command.deadline - STATE_READ_MARGIN - time.monotonic()
+    try:
+        async with asyncio.timeout(min(STATE_READ_TIMEOUT, time_left)):
+            await device.async_update()
+        return {number: device.is_on(channel=number) for number in sockets}
+    except (Exception, asyncio.CancelledError) as e:
+        # Also when cancelled by a lost connection or a shutdown: the command itself has succeeded.
+        logging.info(f"The sockets' state couldn't be read: {type(e).__name__}: {e}")
+        if command.socket_no:
+            # The library has stored the state that the plug confirmed. For both sockets it stores only channel 0.
+            return {command.socket_no: device.is_on(channel=command.socket_no)}
+        return dict.fromkeys(sockets)
 
 
 async def devices_operation_async(device, command: Command):
@@ -301,7 +324,7 @@ async def devices_operation_async(device, command: Command):
             logging.error(f"Invalid operation: {operation}")
             notify_error("Invalid Meross operation requested", "An unsupported device operation was requested.")
             return
-        command.finish(Outcome.DONE, device.is_on(channel=socket_no))
+        command.finish(Outcome.DONE, await read_states(device, command) if command.read_state else None)
     except Exception as e:
         if isinstance(e, CommandError):
             command.finish(Outcome.FAILED)
@@ -363,14 +386,15 @@ class MerossWorker:
         return (self._task is not None and not self._task.done()
                 and time.monotonic() - self._last_tick < LIVENESS_TIMEOUT)
 
-    def submit(self, operation: str, socket_no: int) -> Command | None:
+    def submit(self, operation: str, socket_no: int, read_state: bool = False) -> Command | None:
         """Queues a command; None when it can't be run now."""
         if self._loop is None:
             return None
         # Either the loop claims the command or the timeout cancels the claim, never both. Cancelling
         # `future` can't tell: that can succeed when the command is queued already.
         claim = concurrent.futures.Future()
-        future = asyncio.run_coroutine_threadsafe(self._claim_and_enqueue(claim, operation, socket_no), self._loop)
+        future = asyncio.run_coroutine_threadsafe(
+            self._claim_and_enqueue(claim, operation, socket_no, read_state), self._loop)
         try:
             return future.result(timeout=SUBMIT_TIMEOUT)
         except TimeoutError:
@@ -686,17 +710,17 @@ class MerossWorker:
     # --- Commands ---
 
     async def _claim_and_enqueue(self, claim: concurrent.futures.Future, operation: str,
-                                 socket_no: int) -> Command | None:
+                                 socket_no: int, read_state: bool) -> Command | None:
         if not claim.set_running_or_notify_cancel():
             self._report_lost(operation, socket_no, "the app was busy")
             return None
-        return await self._enqueue(operation, socket_no)
+        return await self._enqueue(operation, socket_no, read_state)
 
-    async def _enqueue(self, operation: str, socket_no: int) -> Command | None:
+    async def _enqueue(self, operation: str, socket_no: int, read_state: bool = False) -> Command | None:
         if shutdown_requested.is_set() or not self.connected or self._online_plug() is None:
             self._report_lost(operation, socket_no, self._loss_reason())
             return None
-        command = Command(operation, socket_no)
+        command = Command(operation, socket_no, read_state)
         self._commands.put_nowait(command)
         # The worker may be busy with a discovery for longer than that.
         self._loop.call_later(COMMAND_MAX_AGE, command.finish_unconfirmed)
@@ -800,15 +824,17 @@ def sockets_operation(operation, socket_no=0):
     except ValueError:
         return jsonify({"error": "Invalid socket number"}), 400
 
-    command = worker.submit(operation, socket_no)
-    if command is None:
-        return jsonify({"error": "Meross or the device is unavailable"}), 503
-    if accepts_html() and waiting_slots.acquire(blocking=False):
-        try:
+    waits = accepts_html() and waiting_slots.acquire(blocking=False)
+    try:
+        command = worker.submit(operation, socket_no, read_state=waits)
+        if command is None:
+            return jsonify({"error": "Meross or the device is unavailable"}), 503
+        if waits:
             return wait_for_result(command)
-        finally:
+        return jsonify({"status": "Operation queued"}), 202
+    finally:
+        if waits:
             waiting_slots.release()
-    return jsonify({"status": "Operation queued"}), 202
 
 
 def accepts_html() -> bool:
@@ -823,7 +849,8 @@ def wait_for_result(command: Command):
     except TimeoutError:
         result = CommandResult(Outcome.UNKNOWN)
     if result.outcome is Outcome.DONE:
-        return jsonify({"status": "done", "socket": command.socket_no, "state": "on" if result.is_on else "off"}), 200
+        names = {True: "on", False: "off", None: "unknown"}
+        return jsonify({"status": "done", "sockets": {str(n): names[on] for n, on in result.states.items()}}), 200
     if result.outcome is Outcome.FAILED:
         return jsonify({"error": "The device answered with an error"}), 502
     if result.outcome is Outcome.NOT_SENT:

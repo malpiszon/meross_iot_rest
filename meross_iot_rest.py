@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 import asyncio
+import concurrent.futures
 import http.client
 import json
 import logging
@@ -13,11 +14,12 @@ import urllib.error
 import urllib.request
 from queue import Queue
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from importlib.metadata import version
 from typing import NamedTuple
 from get_docker_secret import get_docker_secret
 
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
 from meross_iot.controller.device import BaseDevice
 from meross_iot.http_api import MerossHttpClient
 from meross_iot.manager import MerossManager
@@ -76,6 +78,9 @@ PLUG_LOOKUP_RETRY_MIN = 15
 OUTAGE_NOTIFY_AFTER = 60
 # A command not finished this long after its request is dropped.
 COMMAND_MAX_AGE = 15
+# Requests waiting for a command's result at the same time. Each holds one of Waitress' 4 threads,
+# which the health endpoints need too.
+MAX_WAITING_REQUESTS = 2
 # The library has no timeouts of its own for these. Each must stay well below LIVENESS_TIMEOUT,
 # since the worker loop doesn't tick while it waits for one.
 LOGIN_TIMEOUT = 30
@@ -114,6 +119,7 @@ logging.getLogger('meross_iot.manager').addFilter(is_not_enrollment_failure)
 discord_queue: Queue = Queue()
 # --- Set on the first shutdown signal ---
 shutdown_requested = threading.Event()
+waiting_slots = threading.BoundedSemaphore(MAX_WAITING_REQUESTS)
 
 app = Flask(__name__)
 
@@ -233,6 +239,8 @@ def signal_handler(signum, frame):
         return
     logging.info(f"Signal {signum} received. Starting the shut down process.")
     shutdown_requested.set()
+    # Waitress waits for its busy threads before serve() returns, so free the waiting ones now.
+    worker.abort_commands()
     # Runs in the main thread, inside waitress' loop: SystemExit makes serve() return.
     raise SystemExit(0)
 
@@ -242,9 +250,41 @@ def run_asyncio_loop_forever(asyncio_loop):
     asyncio_loop.run_forever()
 
 
-async def devices_operation_async(device, operation, socket_no):
+class Outcome(Enum):
+    DONE = 'done'
+    FAILED = 'failed'  # the plug answered with an error
+    NOT_SENT = 'not sent'
+    UNKNOWN = 'unknown'  # sent, but not confirmed: the plug may have switched
+
+
+class CommandResult(NamedTuple):
+    outcome: Outcome
+    is_on: bool | None = None  # the socket's state, when done
+
+
+class Command:
+    """A queued operation. Changed only on the asyncio loop's thread; other threads wait for `result`."""
+
+    def __init__(self, operation: str, socket_no: int):
+        self.operation = operation
+        self.socket_no = socket_no
+        self.deadline = time.monotonic() + COMMAND_MAX_AGE
+        self.sent = False
+        self.result: concurrent.futures.Future[CommandResult] = concurrent.futures.Future()
+
+    def finish(self, outcome: Outcome, is_on: bool | None = None) -> None:
+        if not self.result.done():
+            self.result.set_result(CommandResult(outcome, is_on))
+
+    def finish_unconfirmed(self) -> None:
+        self.finish(Outcome.UNKNOWN if self.sent else Outcome.NOT_SENT)
+
+
+async def devices_operation_async(device, command: Command):
+    operation, socket_no = command.operation, command.socket_no
     try:
         await device.async_update()
+        command.sent = True
         if operation == 'on':
             await device.async_turn_on(channel=socket_no)
             logging.info(f"Turned on socket {socket_no}.")
@@ -257,7 +297,13 @@ async def devices_operation_async(device, operation, socket_no):
         else:
             logging.error(f"Invalid operation: {operation}")
             notify_error("Invalid Meross operation requested", "An unsupported device operation was requested.")
+            return
+        command.finish(Outcome.DONE, device.is_on(channel=socket_no))
     except Exception as e:
+        if isinstance(e, CommandError):
+            command.finish(Outcome.FAILED)
+        else:
+            command.finish_unconfirmed()
         logging.exception(f"Error during devices operation: {e}")
         notify_error("Meross device operation failed",
                      f"{operation}, socket {socket_no}: {type(e).__name__}. Check the application logs.")
@@ -276,7 +322,7 @@ class MerossWorker:
     """Keeps the Meross session alive and runs the commands.
 
     All state changes happen on the asyncio loop's thread, so they need no locks. Other threads
-    only call submit() and is_alive(), and read `connected`.
+    only call submit(), abort_commands() and is_alive(), and read `connected`.
     """
 
     def __init__(self):
@@ -312,16 +358,21 @@ class MerossWorker:
         return (self._task is not None and not self._task.done()
                 and time.monotonic() - self._last_tick < LIVENESS_TIMEOUT)
 
-    def submit(self, operation: str, socket_no: int) -> bool:
-        """Queues a command; False when it can't be run now."""
+    def submit(self, operation: str, socket_no: int) -> Command | None:
+        """Queues a command; None when it can't be run now."""
         if self._loop is None:
-            return False
+            return None
         future = asyncio.run_coroutine_threadsafe(self._enqueue(operation, socket_no), self._loop)
         try:
             return future.result(timeout=SUBMIT_TIMEOUT)
         except TimeoutError:
             future.cancel()
-            return False
+            return None
+
+    def abort_commands(self) -> None:
+        """Ends all commands, and so the requests waiting for them. Doesn't block."""
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._drop_commands)
 
     # --- Worker loop ---
 
@@ -441,7 +492,7 @@ class MerossWorker:
                 command = await asyncio.wait_for(self._commands.get(), timeout=1)
             except TimeoutError:
                 continue
-            await self._run_command(*command)
+            await self._run_command(command)
 
     async def _close_session(self) -> None:
         manager, http_client = self._manager, self._http_client
@@ -620,33 +671,42 @@ class MerossWorker:
 
     # --- Commands ---
 
-    async def _enqueue(self, operation: str, socket_no: int) -> bool:
-        if not self.connected or self._online_plug() is None:
-            return False
-        self._commands.put_nowait((operation, socket_no, time.monotonic() + COMMAND_MAX_AGE))
-        return True
+    async def _enqueue(self, operation: str, socket_no: int) -> Command | None:
+        if shutdown_requested.is_set() or not self.connected or self._online_plug() is None:
+            return None
+        command = Command(operation, socket_no)
+        self._commands.put_nowait(command)
+        # The worker may be busy with a discovery for longer than that.
+        self._loop.call_later(COMMAND_MAX_AGE, command.finish_unconfirmed)
+        return command
 
     def _drop_commands(self) -> None:
         """Drops the queued commands and the running one, so that none runs after an outage."""
         while not self._commands.empty():
-            operation, socket_no, _ = self._commands.get_nowait()
-            logging.warning(f"Dropped operation: {operation}, socket: {socket_no}.")
+            self._drop(self._commands.get_nowait())
         if self._operation is not None:
             self._operation.cancel()
 
-    async def _run_command(self, operation: str, socket_no: int, deadline: float) -> None:
+    @staticmethod
+    def _drop(command: Command) -> None:
+        logging.warning(f"Dropped operation: {command.operation}, socket: {command.socket_no}.")
+        command.finish(Outcome.NOT_SENT)
+
+    async def _run_command(self, command: Command) -> None:
         plug = self._online_plug() if self.connected else None
-        time_left = deadline - time.monotonic()
+        time_left = command.deadline - time.monotonic()
         if plug is None or time_left <= 0:
-            logging.warning(f"Dropped operation: {operation}, socket: {socket_no}.")
+            self._drop(command)
             return
-        logging.info(f"Handling operation: {operation}, socket: {socket_no}, device: {plug.type}")
-        self._operation = asyncio.create_task(devices_operation_async(plug, operation, socket_no))
+        description = f"operation: {command.operation}, socket: {command.socket_no}"
+        logging.info(f"Handling {description}, device: {plug.type}")
+        self._operation = asyncio.create_task(devices_operation_async(plug, command))
         try:
             await asyncio.wait({self._operation}, timeout=time_left)
             if not self._operation.done() or self._operation.cancelled():
-                logging.warning(f"Aborted operation: {operation}, socket: {socket_no}.")
+                logging.warning(f"Aborted {description}.")
         finally:
+            command.finish_unconfirmed()  # no effect when it has finished
             self._operation.cancel()
             self._operation = None
 
@@ -691,9 +751,35 @@ def sockets_operation(operation, socket_no=0):
     except ValueError:
         return jsonify({"error": "Invalid socket number"}), 400
 
-    if not worker.submit(operation, socket_no):
+    command = worker.submit(operation, socket_no)
+    if command is None:
         return jsonify({"error": "Meross or the device is unavailable"}), 503
+    if accepts_html() and waiting_slots.acquire(blocking=False):
+        try:
+            return wait_for_result(command)
+        finally:
+            waiting_slots.release()
     return jsonify({"status": "Operation queued"}), 202
+
+
+def accepts_html() -> bool:
+    """Tells a person's browser from a script, whose usual `*/*` doesn't count."""
+    return 'text/html' in request.headers.get('Accept', '').lower()
+
+
+def wait_for_result(command: Command):
+    try:
+        # The worker finishes each command by its deadline, unless its loop hangs.
+        result = command.result.result(timeout=COMMAND_MAX_AGE + 1)
+    except TimeoutError:
+        result = CommandResult(Outcome.UNKNOWN)
+    if result.outcome is Outcome.DONE:
+        return jsonify({"status": "done", "socket": command.socket_no, "state": "on" if result.is_on else "off"}), 200
+    if result.outcome is Outcome.FAILED:
+        return jsonify({"error": "The device answered with an error"}), 502
+    if result.outcome is Outcome.NOT_SENT:
+        return jsonify({"error": "The operation was not sent to the device"}), 503
+    return jsonify({"error": "The device did not confirm the operation, it may have switched"}), 504
 
 
 def main():

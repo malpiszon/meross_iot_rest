@@ -62,17 +62,17 @@ class MerossIotRestTestCase(unittest.TestCase):
     def test_sockets_operation_on(self):
         response = self.client.get('/sockets/on/1')
         self.assertEqual(response.status_code, 202)
-        self.worker.submit.assert_called_once_with('on', 1)
+        self.worker.submit.assert_called_once_with('on', 1, read_state=False)
 
     def test_sockets_operation_off(self):
         response = self.client.get('/sockets/off/2')
         self.assertEqual(response.status_code, 202)
-        self.worker.submit.assert_called_once_with('off', 2)
+        self.worker.submit.assert_called_once_with('off', 2, read_state=False)
 
     def test_sockets_operation_toggle(self):
         response = self.client.get('/sockets/toggle/0')
         self.assertEqual(response.status_code, 202)
-        self.worker.submit.assert_called_once_with('toggle', 0)
+        self.worker.submit.assert_called_once_with('toggle', 0, read_state=False)
 
     def test_sockets_operation_unavailable(self):
         self.worker.submit.return_value = None
@@ -121,6 +121,7 @@ class MerossIotRestTestCase(unittest.TestCase):
                 command.finish(*result)
                 self.worker.submit.return_value = command
                 response = self.client.get('/sockets/toggle/1', headers=BROWSER_HEADERS)
+                self.worker.submit.assert_called_with('toggle', 1, read_state=True)
                 self.assertEqual(response.status_code, status)
                 if body:
                     self.assertEqual(response.json, body)
@@ -460,7 +461,7 @@ class FakePlug:
         self.manager = manager
         self.cloud = cloud
         self.online_status = OnlineStatus.ONLINE
-        self.states = {}  # as of the last update, like in the library
+        self.states = {}  # as of the last update or command, like in the library
 
     async def async_update(self):
         await self.manager.mqtt_up.wait()  # like the library: no timeout of its own
@@ -471,7 +472,8 @@ class FakePlug:
         if not self.cloud.plug_online:
             raise CommandTimeoutError("no answer", self.uuid, 10)
         self.online_status = OnlineStatus.ONLINE
-        self.states = dict(self.cloud.sockets)
+        self.states.update(self.cloud.sockets)
+        self.cloud.updates += 1
 
     async def async_turn_on(self, channel):
         await self.cloud.command_gate.wait()
@@ -479,6 +481,7 @@ class FakePlug:
             raise self.cloud.command_error
         self.cloud.commands.append(('on', channel))
         self.cloud.sockets.update(dict.fromkeys([channel] if channel else [1, 2], True))
+        self.states[channel] = True  # for both sockets, only channel 0
         self.cloud.after_command()
 
     def is_on(self, channel):
@@ -544,6 +547,7 @@ class FakeCloud:
         self.commands = []
         self.command_error = None
         self.sockets = {1: False, 2: False}
+        self.updates = 0
         self.after_command = lambda: None
         self.command_gate = asyncio.Event()
         self.command_gate.set()
@@ -606,9 +610,9 @@ class MerossWorkerBase(unittest.IsolatedAsyncioTestCase):
         await self.start()
         await self.until(lambda: self.worker.connected)
 
-    def submit(self, operation='on', socket_no=1):
+    def submit(self, operation='on', socket_no=1, read_state=True):
         # As a request thread does it.
-        return asyncio.to_thread(self.worker.submit, operation, socket_no)
+        return asyncio.to_thread(self.worker.submit, operation, socket_no, read_state)
 
     def error_titles(self):
         return [call.args[0] for call in self.notify_error.call_args_list]
@@ -985,6 +989,12 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.assertEqual(await self.result(await self.submit(socket_no=0)),
                          CommandResult(Outcome.DONE, {1: True, 2: False}))
 
+    async def test_state_is_not_read_when_no_request_waits_for_it(self):
+        await self.start_connected()
+        updates = self.cloud.updates
+        self.assertEqual(await self.result(await self.submit(read_state=False)), CommandResult(Outcome.DONE))
+        self.assertEqual(self.cloud.updates, updates + 1)  # only the one before the command
+
     async def test_command_is_done_when_the_state_cannot_be_read(self):
         await self.start_connected()
         self.cloud.after_command = lambda: setattr(self.cloud, 'plug_online', False)
@@ -996,7 +1006,7 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.configure(COMMAND_MAX_AGE=0.6, STATE_READ_TIMEOUT=30)
         await self.start_connected()
         self.cloud.after_command = self.cloud.managers[0].mqtt_up.clear
-        self.assertEqual(await self.result(await self.submit()), CommandResult(Outcome.DONE, {1: None}))
+        self.assertEqual(await self.result(await self.submit()), CommandResult(Outcome.DONE, {1: True}))
         await self.until(lambda: self.worker._operation is None)
         self.notify_error.assert_not_called()
 
@@ -1005,14 +1015,14 @@ class MerossWorkerTestCase(MerossWorkerBase):
         await self.start_connected()
         manager = self.cloud.managers[0]
         self.cloud.after_command = manager.mqtt_up.clear
-        self.assertEqual(await self.result(await self.submit()), CommandResult(Outcome.DONE, {1: None}))
+        self.assertEqual(await self.result(await self.submit()), CommandResult(Outcome.DONE, {1: True}))
         manager.mqtt_up.set()
 
         self.configure(STATE_READ_TIMEOUT=30)
         command = await self.submit()
         await self.until(lambda: len(self.cloud.commands) == 2)
         await manager.drop()
-        self.assertEqual(await self.result(command), CommandResult(Outcome.DONE, {1: None}))
+        self.assertEqual(await self.result(command), CommandResult(Outcome.DONE, {1: True}))
 
     async def test_command_result_of_a_failure(self):
         await self.start_connected()

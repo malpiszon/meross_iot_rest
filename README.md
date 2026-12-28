@@ -20,9 +20,18 @@ Starts a Meross Manager infinite loop that executes operations received from RES
 
 | Endpoint | Answers |
 | --- | --- |
-| `/sockets/<on\|off\|toggle>[/<0-2>]` | `202` when the command is queued (`0`, the default, means both sockets), `400` when it is invalid, `503` when Meross or the plug is unavailable. A command that can't run in time is dropped, never run after an outage. |
+| `/sockets/<on\|off\|toggle>[/<0-2>]` | `202` when the command is queued (`0`, the default, means both sockets), `400` when it is invalid, `503` when Meross or the plug is unavailable. A command that can't run in time is dropped, never run after an outage. In a browser, shows the result instead, see below. |
 | `/healthcheck` | Readiness: `200` while connected to Meross, otherwise `500`. An offline plug doesn't fail it. |
 | `/livez` | Liveness: `500` when the worker loop has stopped or hangs, otherwise `200`. A Meross outage never fails it, so restart the container on this one, not on `/healthcheck`. |
+
+A request to `/sockets` that accepts `text/html`, as browsers do, waits up to about 15 s for the result (at most 2 requests at a time, the next ones get the `202`):
+
+| Status | Meaning |
+| --- | --- |
+| `200` | Done; the answer has the socket's new state. |
+| `502` | The plug answered with an error. |
+| `503` | Not sent to the plug, safe to repeat. |
+| `504` | Sent, but not confirmed. The plug may have switched, so check it before repeating a `toggle`. |
 
 ## Configuration
 

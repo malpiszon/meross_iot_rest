@@ -11,20 +11,25 @@ import json
 import os
 import tempfile
 import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 from queue import Queue
 from get_docker_secret import get_docker_secret
 import meross_iot_rest
 from meross_iot.manager import MerossManager
 from meross_iot.model.enums import OnlineStatus
-from meross_iot.model.exception import CommandTimeoutError
+from meross_iot.model.exception import CommandError, CommandTimeoutError
 from meross_iot.model.http.device import HttpDeviceInfo
 from meross_iot.model.http.error_codes import ErrorCodes
 from meross_iot.model.http.exception import (
     BadLoginException, HttpApiError, TokenExpiredException, TooManyTokensException, WrongMFA,
 )
 from meross_iot.model.push.online import OnlinePushNotification
-from meross_iot_rest import app, MerossWorker
+from waitress import create_server
+from meross_iot_rest import app, Command, CommandResult, MerossWorker, Outcome
+
+BROWSER_HEADERS = {'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'}
+
 
 class MerossIotRestTestCase(unittest.TestCase):
 
@@ -70,12 +75,12 @@ class MerossIotRestTestCase(unittest.TestCase):
         self.worker.submit.assert_called_once_with('toggle', 0)
 
     def test_sockets_operation_unavailable(self):
-        self.worker.submit.return_value = False
+        self.worker.submit.return_value = None
         response = self.client.get('/sockets/on/1')
         self.assertEqual(response.status_code, 503)
 
     def test_sockets_operation_invalid_while_unavailable(self):
-        self.worker.submit.return_value = False
+        self.worker.submit.return_value = None
         self.assertEqual(self.client.get('/sockets/on/3').status_code, 400)
 
     def test_livez(self):
@@ -98,6 +103,65 @@ class MerossIotRestTestCase(unittest.TestCase):
         response = self.client.get('/sockets/on/3')
         self.assertEqual(response.status_code, 400)
         self.assertIn(b'Socket number out of bounds', response.data)
+
+
+    def test_browser_gets_the_result(self):
+        cases = (
+            (CommandResult(Outcome.DONE, True), 200, {"status": "done", "socket": 1, "state": "on"}),
+            (CommandResult(Outcome.DONE, False), 200, {"status": "done", "socket": 1, "state": "off"}),
+            (CommandResult(Outcome.FAILED), 502, None),
+            (CommandResult(Outcome.NOT_SENT), 503, None),
+            (CommandResult(Outcome.UNKNOWN), 504, None),
+        )
+        for result, status, body in cases:
+            with self.subTest(result=result):
+                command = Command('toggle', 1)
+                command.finish(*result)
+                self.worker.submit.return_value = command
+                response = self.client.get('/sockets/toggle/1', headers=BROWSER_HEADERS)
+                self.assertEqual(response.status_code, status)
+                if body:
+                    self.assertEqual(response.json, body)
+                else:
+                    self.assertIn('error', response.json)
+
+    def test_script_does_not_wait(self):
+        self.worker.submit.return_value = Command('on', 1)
+        for headers in ({}, {'Accept': '*/*'}, {'Accept': 'application/json'}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.client.get('/sockets/on/1', headers=headers).status_code, 202)
+
+    def test_browser_stops_waiting_when_the_worker_hangs(self):
+        self.worker.submit.return_value = Command('on', 1)
+        with patch('meross_iot_rest.COMMAND_MAX_AGE', -0.99):
+            response = self.client.get('/sockets/on/1', headers=BROWSER_HEADERS)
+        self.assertEqual(response.status_code, 504)
+
+    def test_health_endpoints_answer_while_requests_wait(self):
+        self.worker.connected = True
+        self.worker.is_alive.return_value = True
+        command = Command('on', 1)
+        self.worker.submit.return_value = command
+        server = create_server(app, host='127.0.0.1', port=0)
+        threading.Thread(target=server.run, daemon=True).start()
+        self.addCleanup(server.task_dispatcher.shutdown)
+
+        def get(path, headers=None):
+            url = f'http://127.0.0.1:{server.effective_port}{path}'
+            with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=2) as response:
+                return response.status
+
+        statuses = Queue()
+        # More than Waitress has threads.
+        for _ in range(6):
+            threading.Thread(target=lambda: statuses.put(get('/sockets/on/1', BROWSER_HEADERS)), daemon=True).start()
+        # Those over the limit don't wait.
+        self.assertEqual([statuses.get(timeout=2) for _ in range(4)], [202] * 4)
+        self.assertEqual(get('/livez'), 200)
+        self.assertEqual(get('/healthcheck'), 200)
+        self.assertTrue(statuses.empty())
+        command.finish(Outcome.DONE, True)
+        self.assertEqual([statuses.get(timeout=2) for _ in range(2)], [200] * 2)
 
 
 class LibraryLogFilterTestCase(unittest.IsolatedAsyncioTestCase):
@@ -320,7 +384,7 @@ class DeviceOperationTestCase(unittest.IsolatedAsyncioTestCase):
         device = MagicMock(async_update=AsyncMock(side_effect=CommandTimeoutError("private", "example", 1)))
 
         with patch('meross_iot_rest.notify_error') as notify_error, self.assertLogs(level='ERROR'):
-            await meross_iot_rest.devices_operation_async(device, 'toggle', 1)
+            await meross_iot_rest.devices_operation_async(device, Command('toggle', 1))
 
         notify_error.assert_called_once_with(
             "Meross device operation failed", "toggle, socket 1: CommandTimeoutError. Check the application logs.")
@@ -407,7 +471,12 @@ class FakePlug:
 
     async def async_turn_on(self, channel):
         await self.cloud.command_gate.wait()
+        if self.cloud.command_error:
+            raise self.cloud.command_error
         self.cloud.commands.append(('on', channel))
+
+    def is_on(self, channel):
+        return self.cloud.commands[-1] == ('on', channel)
 
 
 class FakeManager:
@@ -467,6 +536,7 @@ class FakeCloud:
         self.discoveries = 0
         self.managers = []
         self.commands = []
+        self.command_error = None
         self.command_gate = asyncio.Event()
         self.command_gate.set()
 
@@ -890,6 +960,77 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.cloud.command_gate.set()
         await asyncio.sleep(0.05)
         self.assertEqual(self.cloud.commands, [])
+
+    async def result(self, command):
+        return await asyncio.wait_for(asyncio.wrap_future(command.result), timeout=1)
+
+    async def test_command_result_done(self):
+        await self.start_connected()
+        self.assertEqual(await self.result(await self.submit()), CommandResult(Outcome.DONE, True))
+
+    async def test_command_result_of_a_failure(self):
+        await self.start_connected()
+        for error, outcome in ((CommandError({}), Outcome.FAILED),
+                               (CommandTimeoutError("no answer", 'example', 10), Outcome.UNKNOWN)):
+            with self.subTest(outcome=outcome):
+                self.cloud.command_error = error
+                self.assertEqual((await self.result(await self.submit())).outcome, outcome)
+
+    async def test_command_result_when_the_plug_does_not_answer_the_update(self):
+        await self.start_connected()
+        self.cloud.plug_online = False
+        self.assertEqual((await self.result(await self.submit())).outcome, Outcome.NOT_SENT)
+
+    async def test_drop_ends_the_running_and_the_queued_command_at_once(self):
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        running = await self.submit(socket_no=1)
+        queued = await self.submit(socket_no=2)
+        await self.until(lambda: running.sent)
+        await self.cloud.managers[0].drop()
+        self.assertEqual((await self.result(running)).outcome, Outcome.UNKNOWN)
+        self.assertEqual((await self.result(queued)).outcome, Outcome.NOT_SENT)
+
+    async def test_late_command_result(self):
+        self.configure(COMMAND_MAX_AGE=0.05)
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        running = await self.submit(socket_no=1)
+        queued = await self.submit(socket_no=2)
+        queued.deadline = running.deadline
+        self.assertEqual((await self.result(running)).outcome, Outcome.UNKNOWN)
+        self.assertEqual((await self.result(queued)).outcome, Outcome.NOT_SENT)
+
+    async def test_late_command_result_while_a_discovery_hangs(self):
+        self.configure(COMMAND_MAX_AGE=0.05)
+        await self.start_connected()
+        plug = self.cloud.managers[0].devices[0]
+        discovery_started = asyncio.Event()
+
+        async def hanging_discovery(timeout):
+            discovery_started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(self.worker, '_discover', hanging_discovery):
+            plug.online_status = OnlineStatus.OFFLINE
+            await asyncio.wait_for(discovery_started.wait(), timeout=5)
+            plug.online_status = OnlineStatus.ONLINE  # by a push
+            command = await self.submit()
+            self.assertEqual((await self.result(command)).outcome, Outcome.NOT_SENT)
+
+    async def test_shutdown_signal_ends_the_commands_and_rejects_new_ones(self):
+        self.addCleanup(meross_iot_rest.shutdown_requested.clear)
+        self.configure(worker=self.worker)
+        await self.start_connected()
+        self.cloud.command_gate.clear()
+        running = await self.submit(socket_no=1)
+        queued = await self.submit(socket_no=2)
+        await self.until(lambda: running.sent)
+        with self.assertRaises(SystemExit):
+            meross_iot_rest.signal_handler(15, None)
+        self.assertEqual((await self.result(running)).outcome, Outcome.UNKNOWN)
+        self.assertEqual((await self.result(queued)).outcome, Outcome.NOT_SENT)
+        self.assertIsNone(await self.submit())
 
     async def test_not_alive_when_the_loop_hangs_or_stops(self):
         await self.start_connected()

@@ -14,7 +14,7 @@ Starts a Meross Manager infinite loop that executes operations received from RES
   - `on`, `off`, `toggle` operations supported.
 - Credentials taken from Docker secrets, with environment variables as a fallback (`get-docker-secret` lib).
 - Optional Discord notifications for app lifecycle events, outages of a minute or longer, logins blocked by Meross (at once, with the cause), lost commands and important errors. Messages show the time of the event; one that can't be sent is retried for up to 5 minutes.
-- A command that is rejected, dropped or aborted is reported to Discord with the operation, the socket and the reason. After one such message, further lost commands aren't reported to Discord for 12 hours or until a command succeeds, only in the app's log. The message about a restored Meross connection says how many were lost in the outage.
+- A command that is rejected, dropped or aborted is reported to Discord with the operation, the socket and the reason. After one such message, further lost commands aren't reported to Discord for 12 hours, or until a command succeeds or a restored Meross connection is reported, only in the app's log. The message about a restored Meross connection says how many were lost in the outage.
 - Recovers from Meross and network outages without a restart. Wrong credentials are not retried, since that could lock the account: fix them and restart the app. When Meross throttles or locks the account, the next login waits 30 minutes. Don't restart the app then: it would log in at once, which can prolong the block.
 
 ## Endpoints

@@ -1064,6 +1064,22 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.assert_one_loss("Meross command not run", "on, socket 1: the app was busy.")
         self.assertEqual(self.cloud.commands, [])
 
+    async def test_command_queued_as_the_timeout_expires_is_not_reported_lost(self):
+        self.configure(SUBMIT_TIMEOUT=0.05)
+        await self.start_connected()
+        enqueue = self.worker._enqueue
+
+        async def enqueue_and_block(*args):
+            command = await enqueue(*args)
+            time.sleep(0.3)  # the request thread times out before it can get the command
+            return command
+
+        with patch.object(self.worker, '_enqueue', enqueue_and_block):
+            command = await self.submit()
+        self.assertIsNotNone(command)
+        self.assertEqual((await self.result(command)).outcome, Outcome.DONE)
+        self.assertEqual(self.error_titles(), [])
+
     async def test_command_dropped_from_the_queue_is_reported(self):
         self.configure(OUTAGE_NOTIFY_AFTER=60)
         await self.start_connected()
@@ -1103,7 +1119,7 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.assertEqual(sum("Meross command not run" in line for line in logs.output), 3)
         self.assertEqual(self.error_titles(), ["Meross command not run"])
 
-        # A new outage alone doesn't allow the next message, a success does.
+        # A new short outage alone doesn't allow the next message, a success does.
         manager.mqtt_up.set()
         await self.until(lambda: self.worker.connected)
         await manager.drop()
@@ -1120,6 +1136,17 @@ class MerossWorkerTestCase(MerossWorkerBase):
         self.worker._loss_notified_at -= meross_iot_rest.LOST_COMMAND_NOTIFY_INTERVAL
         self.assertIsNone(await self.submit())
         self.assertEqual(self.error_titles(), ["Meross command not run"] * 3)
+
+    async def test_loss_after_an_announced_outage_is_reported_again(self):
+        await self.start_connected()
+        manager = self.cloud.managers[0]
+        for _ in range(2):
+            await manager.drop()
+            self.assertIsNone(await self.submit())
+            self.assertIsNone(await self.submit())
+            manager.mqtt_up.set()
+            await self.until(lambda: self.worker.connected)
+        self.assertEqual(self.error_titles().count("Meross command not run"), 2)
 
     async def test_command_lost_to_a_shutdown_is_not_blamed_on_an_outage(self):
         self.addCleanup(meross_iot_rest.shutdown_requested.clear)

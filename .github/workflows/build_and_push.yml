@@ -424,3 +424,18 @@ jobs:
             echo "- Rebuild reason: ${REBUILD_REASON}"
             echo "- New package built and pushed: ${NEW_PACKAGE_PUSHED}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Renovate in the deployment repo bumps the image and merges, which deploys
+  # it. Its daily run is the fallback if this fails. The repo is private: its
+  # name is a secret, so logs mask it. Skipped when nothing was published.
+  deploy:
+    needs: [reserve, build]
+    if: needs.reserve.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Start Renovate in the deployment repo
+        env:
+          GH_TOKEN: ${{ secrets.HOMELAB_RENOVATE_TOKEN }}
+          DEPLOY_REPO: ${{ secrets.HOMELAB_RENOVATE_REPO }}
+        run: gh api "repos/${DEPLOY_REPO}/actions/workflows/renovate.yml/dispatches" -f ref=master

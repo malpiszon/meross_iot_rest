@@ -424,3 +424,16 @@ jobs:
             echo "- Rebuild reason: ${REBUILD_REASON}"
             echo "- New package built and pushed: ${NEW_PACKAGE_PUSHED}"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Renovate there bumps the image and merges, which deploys it. Its daily run
+  # is the fallback if this fails. Skipped when nothing was published.
+  deploy:
+    needs: [reserve, build]
+    if: needs.reserve.outputs.version != ''
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Start Renovate in homelab-k8s
+        env:
+          GH_TOKEN: ${{ secrets.HOMELAB_RENOVATE_TOKEN }}
+        run: gh api repos/malpiszon/homelab-k8s/actions/workflows/renovate.yml/dispatches -f ref=master
